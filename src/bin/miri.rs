@@ -41,6 +41,7 @@ mod log;
 use std::env;
 use std::num::{NonZero, NonZeroI32};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Once;
@@ -522,6 +523,14 @@ fn main() {
                         "`-Zmiri-tree-borrows` is required before `-Zmiri-tree-borrows-no-precise-interior-mut`"
                     ),
             };
+        } else if arg == "-Zmiri-mutability-tracker" {
+            miri_config.borrow_tracker = 
+                Some(BorrowTrackerMethod::MutabilityTracker);
+        } else if arg == "-Zmiri-disable-mut-to-const" {
+            miri_config.borrow_tracker = 
+                Some(BorrowTrackerMethod::DisableMutToConst);
+        } else if let Some(param) = arg.strip_prefix("-Zmiri-log-file=") {
+            miri_config.borrow_log_file = Some(PathBuf::from(param.to_owned()));
         } else if arg == "-Zmiri-disable-data-race-detector" {
             miri_config.data_race_detector = false;
             miri_config.weak_memory_emulation = false;

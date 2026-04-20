@@ -44,6 +44,8 @@ pub struct MiriConfig {
     pub validation: ValidationMode,
     /// Determines if Stacked Borrows or Tree Borrows is enabled.
     pub borrow_tracker: Option<BorrowTrackerMethod>,
+    /// Determines the filepath to write the borrow logs to.
+    pub borrow_log_file: Option<PathBuf>,
     /// Controls alignment checking.
     pub check_alignment: AlignmentCheck,
     /// Action for an op requiring communication with the host.
@@ -125,6 +127,7 @@ impl Default for MiriConfig {
             env: vec![],
             validation: ValidationMode::Shallow,
             borrow_tracker: Some(BorrowTrackerMethod::StackedBorrows),
+            borrow_log_file: None,
             check_alignment: AlignmentCheck::Int,
             isolated_op: IsolatedOp::Reject(RejectOpWith::Abort),
             ignore_leaks: false,
@@ -484,12 +487,27 @@ pub fn eval_entry<'tcx>(
     // indicate an error.
     let Err(res) = res.report_err();
 
+    let status = report_result(&ecx, res);
+
+    // Both success and UB land here — write logs regardless
+    let machine = &ecx.machine;
+    if let Some(bt) = &machine.borrow_tracker {
+        let bt = bt.borrow();
+        let source_file = tcx.sess.source_map()
+            .span_to_filename(tcx.def_span(entry_id));
+        // if bt.log_enabled {
+            bt.event_log.flush(&status, source_file, &config.borrow_log_file);
+        // }
+    }
+
     // Error reporting: if we survive all checks, we return the exit code the program gave us.
     'miri_error: {
         // Show diagnostic, if any.
-        let Some((return_code, leak_check)) = report_result(&ecx, res) else {
+        if status.is_none() {
             break 'miri_error;
         };
+
+        let (return_code, leak_check) = status.unwrap();
 
         // If we get here there was no fatal error -- yet.
         // Possibly check for memory leaks.

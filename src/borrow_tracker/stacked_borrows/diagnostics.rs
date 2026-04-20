@@ -195,6 +195,7 @@ struct RetagOp {
 pub struct RetagInfo {
     pub cause: RetagCause,
     pub in_field: bool,
+    pub is_box: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

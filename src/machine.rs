@@ -984,6 +984,22 @@ impl<'tcx> MiriMachine<'tcx> {
             sync_objs: BTreeMap::default(),
         })
     }
+
+    fn is_main_frame(ecx: &InterpCx<'tcx, MiriMachine<'tcx>>) -> bool {
+        let frame = ecx.frame();
+        Self::is_main_frame_by_instance(ecx, frame.instance())
+    }
+
+    fn is_main_frame_by_instance(
+        ecx: &InterpCx<'tcx, MiriMachine<'tcx>>,
+        instance: ty::Instance<'tcx>,
+    ) -> bool {
+        let def_id = instance.def_id();
+        if !def_id.is_local() {
+            return false;
+        }
+        ecx.tcx.opt_item_name(def_id).is_some_and(|name| name.as_str() == "main")
+    }
 }
 
 impl VisitProvenance for MiriMachine<'_> {
@@ -1766,6 +1782,13 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
 
     #[inline(always)]
     fn after_stack_push(ecx: &mut InterpCx<'tcx, Self>) -> InterpResult<'tcx> {
+        // Enable borrow event logging
+        if Self::is_main_frame(ecx) {
+            if let Some(bt) = &mut ecx.machine.borrow_tracker {
+                bt.get_mut().log_enabled = true;
+            }
+        }
+
         if ecx.frame().extra.user_relevance >= ecx.active_thread_ref().current_user_relevance() {
             // We just pushed a frame that's at least as relevant as the so-far most relevant frame.
             // That means we are now the most relevant frame.
@@ -1776,6 +1799,13 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
     }
 
     fn before_stack_pop(ecx: &mut InterpCx<'tcx, Self>) -> InterpResult<'tcx> {
+        // Disable borrow event logging
+        if Self::is_main_frame(ecx) {
+            if let Some(bt) = &mut ecx.machine.borrow_tracker {
+                bt.get_mut().log_enabled = false;
+            }
+        }
+
         let frame = ecx.frame();
         // We want this *before* the return value copy, because the return place itself is protected
         // until we do `on_stack_pop` here, and we need to un-protect it to copy the return value.

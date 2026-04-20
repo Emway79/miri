@@ -11,7 +11,7 @@ use crate::*;
 
 pub mod diagnostics;
 mod foreign_access_skipping;
-mod perms;
+pub(crate) mod perms;
 mod tree;
 mod tree_visitor;
 mod unimap;
@@ -108,7 +108,7 @@ impl<'tcx> Tree {
 #[derive(Debug, Clone, Copy)]
 pub struct NewPermission {
     /// Permission for the frozen part of the range.
-    freeze_perm: Permission,
+    pub(crate) freeze_perm: Permission,
     /// Whether a read access should be performed on the frozen part on a retag.
     freeze_access: bool,
     /// Permission for the non-frozen part of the range.
