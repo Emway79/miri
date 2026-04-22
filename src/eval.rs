@@ -493,10 +493,9 @@ pub fn eval_entry<'tcx>(
     let machine = &ecx.machine;
     if let Some(bt) = &machine.borrow_tracker {
         let bt = bt.borrow();
-        let source_file = tcx.sess.source_map()
-            .span_to_filename(tcx.def_span(entry_id));
+        let source_file = tcx.sess.source_map().span_to_filename(tcx.def_span(entry_id));
         // if bt.log_enabled {
-            bt.event_log.flush(&status, source_file, &config.borrow_log_file);
+        bt.event_log.flush(&status, source_file, &config.borrow_log_file);
         // }
     }
 

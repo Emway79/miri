@@ -524,11 +524,9 @@ fn main() {
                     ),
             };
         } else if arg == "-Zmiri-mutability-tracker" {
-            miri_config.borrow_tracker = 
-                Some(BorrowTrackerMethod::MutabilityTracker);
+            miri_config.borrow_tracker = Some(BorrowTrackerMethod::MutabilityTracker);
         } else if arg == "-Zmiri-disable-mut-to-const" {
-            miri_config.borrow_tracker = 
-                Some(BorrowTrackerMethod::DisableMutToConst);
+            miri_config.borrow_tracker = Some(BorrowTrackerMethod::DisableMutToConst);
         } else if let Some(param) = arg.strip_prefix("-Zmiri-log-file=") {
             miri_config.borrow_log_file = Some(PathBuf::from(param.to_owned()));
         } else if arg == "-Zmiri-disable-data-race-detector" {

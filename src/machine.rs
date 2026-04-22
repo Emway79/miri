@@ -356,7 +356,7 @@ impl interpret::Provenance for Provenance {
 impl fmt::Debug for ProvenanceExtra {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ProvenanceExtra::Concrete(pid) => write!(f, "{pid:?}"),
+            ProvenanceExtra::Concrete(tag) => write!(f, "{tag:?}"),
             ProvenanceExtra::Wildcard => write!(f, "<wildcard>"),
         }
     }
@@ -365,7 +365,7 @@ impl fmt::Debug for ProvenanceExtra {
 impl ProvenanceExtra {
     pub fn and_then<T>(self, f: impl FnOnce(BorTag) -> Option<T>) -> Option<T> {
         match self {
-            ProvenanceExtra::Concrete(pid) => f(pid),
+            ProvenanceExtra::Concrete(tag) => f(tag),
             ProvenanceExtra::Wildcard => None,
         }
     }
