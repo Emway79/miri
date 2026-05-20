@@ -1,34 +1,67 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::num::NonZero;
 use std::path::PathBuf;
+use std::{fmt, mem};
 
 use rustc_abi::Size;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
-use rustc_middle::mir::RetagKind;
+use rustc_middle::mir::{Mutability, RetagKind};
+use rustc_middle::ty::layout::HasTypingEnv;
+use rustc_middle::ty::{self, Ty};
 use rustc_span::FileName;
 use smallvec::SmallVec;
 
-use crate::borrow_tracker::stacked_borrows::EvalContextPrivExt;
+use crate::borrow_tracker::disable_mut_const::{ConstMut, EvalContextExt as _};
+use crate::borrow_tracker::stacked_borrows::EvalContextPrivExt as _;
 use crate::borrow_tracker::stacked_borrows::diagnostics::{RetagCause, RetagInfo};
+use crate::borrow_tracker::tree_borrows::EvalContextPrivExt as _;
 use crate::*;
-use crate::{borrow_tracker::disable_mut_const::{ConstMut, EvalContextExt as _}};
+pub mod disable_mut_const;
 pub mod stacked_borrows;
 pub mod tree_borrows;
-pub mod disable_mut_const;
 
 #[derive(Copy, Clone, Debug)]
 pub enum BorrowEvent {
-    Alloc { alloc_id: AllocId, alloc_size: Size, tag:  Option<BorTag> },
-    Dealloc { alloc_id: AllocId, alloc_size: Size, tag:  Option<BorTag> },
-    Access { kind: AccessKind, alloc_id: AllocId, range: AllocRange, tag:  Option<BorTag> },
-    Retag { perm: PointerType, alloc_id: AllocId, range: AllocRange, old_tag: Option<BorTag>, 
-            new_tag: Option<BorTag>, im: IMKind, protector: Protector },
-    FnEnd { fn_id: u64 },
-    Expose { alloc_id: AllocId, tag: BorTag },
+    Alloc {
+        alloc_id: AllocId,
+        alloc_size: Size,
+        tag: Option<LogTag>,
+    },
+    Dealloc {
+        alloc_id: AllocId,
+        alloc_size: Size,
+        tag: Option<LogTag>,
+    },
+    Access {
+        kind: AccessKind,
+        alloc_id: AllocId,
+        range: AllocRange,
+        tag: Option<LogTag>,
+    },
+    Retag {
+        perm: PointerType,
+        alloc_id: AllocId,
+        range: AllocRange,
+        old_tag: Option<LogTag>,
+        new_tag: Option<LogTag>,
+        im: IMKind,
+        protector: Protector,
+    },
+    FnEnd {
+        fn_id: u64,
+    },
+    Expose {
+        alloc_id: AllocId,
+        tag: LogTag,
+    },
+}
+
+#[derive(Copy, Clone, Hash, PartialEq, Eq, Debug)]
+pub enum LogTag {
+    Real(BorTag),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -72,8 +105,9 @@ impl fmt::Display for AccessKind {
 
 /// Helper struct to track and sequentially map IDs starting from 0.
 struct TlaFormatter {
-    tag_map: FxHashMap<Option<BorTag>, usize>,
+    tag_map: FxHashMap<Option<LogTag>, usize>,
     fn_map: FxHashMap<u64, usize>,
+    alloc_map: FxHashMap<AllocId, usize>,
     // Maps (alloc_id, segment_index) → location id
     // where segment_index is into the sorted atomic segments for that alloc
     loc_map: FxHashMap<(AllocId, usize), usize>,
@@ -97,8 +131,8 @@ impl TlaFormatter {
                     bp.insert(0);
                     bp.insert(alloc_size.bytes());
                 }
-                BorrowEvent::Access { alloc_id, range, .. } |
-                BorrowEvent::Retag { alloc_id, range, .. } => {
+                BorrowEvent::Access { alloc_id, range, .. }
+                | BorrowEvent::Retag { alloc_id, range, .. } => {
                     let bp = breakpoints.entry(*alloc_id).or_default();
                     bp.insert(range.start.bytes());
                     bp.insert(range.start.bytes() + range.size.bytes());
@@ -110,6 +144,7 @@ impl TlaFormatter {
         Self {
             tag_map: FxHashMap::default(),
             fn_map: FxHashMap::default(),
+            alloc_map: FxHashMap::default(),
             loc_map: FxHashMap::default(),
             breakpoints,
         }
@@ -118,7 +153,7 @@ impl TlaFormatter {
     fn get_locations(&mut self, alloc_id: AllocId, start: u64, size: u64) -> String {
         let end = start + size;
         let bp = self.breakpoints.get(&alloc_id).expect("alloc not seen in prepass");
-        
+
         // Collect the sorted breakpoints, find the segments that fall within [start, end)
         let sorted: Vec<u64> = bp.iter().copied().collect();
         let mut locs = Vec::new();
@@ -130,28 +165,57 @@ impl TlaFormatter {
             if seg_start >= start && seg_end <= end {
                 let id = self.loc_map.len();
                 let l = *self.loc_map.entry((alloc_id, i)).or_insert(id);
-                locs.push(format!("L{l}"));
+                locs.push(format!("{l}"));
             }
         }
 
         format!("<<{}>>", locs.join(", "))
     }
 
-    fn get_tag(&mut self, tag: Option<BorTag>) -> String {
+    fn get_tag(&mut self, tag: Option<LogTag>) -> String {
         if tag.is_none() {
             return "NONE".to_string();
         };
 
         let id = self.tag_map.len();
         let t = *self.tag_map.entry(tag).or_insert(id);
-        format!("T{t}")
+        format!("{t}")
     }
 
     fn get_fn(&mut self, fn_id: u64) -> String {
         let id = self.fn_map.len();
         let f = *self.fn_map.entry(fn_id).or_insert(id);
-        format!("F{f}")
+        format!("{f}")
     }
+
+    fn get_alloc(&mut self, alloc_id: AllocId) -> String {
+        let id = self.alloc_map.len();
+        let a = *self.alloc_map.entry(alloc_id).or_insert(id);
+        format!("{a}")
+    }
+}
+
+fn emit_alloc_for_tag(
+    tag: Option<LogTag>,
+    alloc_by_tag: &FxHashMap<LogTag, (AllocId, Size)>,
+    emitted_allocs: &mut FxHashSet<LogTag>,
+    fmt: &mut TlaFormatter,
+    events_tla: &mut Vec<String>,
+) {
+    let Some(tag @ LogTag::Real(_)) = tag else {
+        return;
+    };
+    let Some((alloc_id, alloc_size)) = alloc_by_tag.get(&tag) else {
+        return;
+    };
+    if !emitted_allocs.insert(tag) {
+        return;
+    }
+
+    let t = fmt.get_tag(Some(tag));
+    let locs = fmt.get_locations(*alloc_id, 0, alloc_size.bytes());
+    let a = fmt.get_alloc(*alloc_id);
+    events_tla.push(format!("<<Op_Alloc({t}, {locs}, {a})>>"));
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,28 +226,28 @@ pub struct Logger {
 
 impl Logger {
     pub fn new() -> Self {
-        Logger {
-            event_log: Vec::new(),
-        }
+        Logger { event_log: Vec::new() }
     }
 
     pub fn push(&mut self, event: BorrowEvent) {
         self.event_log.push(event);
-        println!("{:?}", event); // TODO remove
     }
 
-    pub fn flush(&self, status: &Option<(i32, bool)>, program_name: FileName, log_file: &Option<PathBuf>) {
+    pub fn flush(
+        &self,
+        status: &Option<(i32, bool)>,
+        program_name: FileName,
+        log_file: &Option<PathBuf>,
+    ) {
         let Some(file_path) = log_file else {
             return;
         };
 
         let program = program_name.into_local_path().expect("Somehow missing file name");
-        
+
         // Extract the test name from the file and replace hyphens (TLA+ doesn't like them in names)
-        let test_name = program.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("UnknownTest")
-            .replace("-", "_");
+        let test_name =
+            program.file_stem().and_then(|s| s.to_str()).unwrap_or("UnknownTest").replace("-", "_");
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -193,19 +257,75 @@ impl Logger {
 
         let mut fmt = TlaFormatter::new(&self.event_log);
         let mut events_tla = Vec::new();
+        let mut alloc_by_tag: FxHashMap<LogTag, (AllocId, Size)> = FxHashMap::default();
+        let mut emitted_allocs: FxHashSet<LogTag> = FxHashSet::default();
+
+        for event in &self.event_log {
+            if let BorrowEvent::Alloc { alloc_id, alloc_size, tag: Some(tag) } = event {
+                alloc_by_tag.insert(*tag, (*alloc_id, *alloc_size));
+            }
+        }
 
         // Note: Replace `self.events` with whatever field stores your `BorrowEvent` sequence.
         for event in &self.event_log {
+            match event {
+                BorrowEvent::Alloc { tag, .. }
+                | BorrowEvent::Dealloc { tag, .. }
+                | BorrowEvent::Access { tag, .. } => {
+                    emit_alloc_for_tag(
+                        *tag,
+                        &alloc_by_tag,
+                        &mut emitted_allocs,
+                        &mut fmt,
+                        &mut events_tla,
+                    );
+                }
+                BorrowEvent::Retag { old_tag, new_tag, .. } => {
+                    emit_alloc_for_tag(
+                        *old_tag,
+                        &alloc_by_tag,
+                        &mut emitted_allocs,
+                        &mut fmt,
+                        &mut events_tla,
+                    );
+                    emit_alloc_for_tag(
+                        *new_tag,
+                        &alloc_by_tag,
+                        &mut emitted_allocs,
+                        &mut fmt,
+                        &mut events_tla,
+                    );
+                }
+                BorrowEvent::Expose { tag, .. } => {
+                    emit_alloc_for_tag(
+                        Some(*tag),
+                        &alloc_by_tag,
+                        &mut emitted_allocs,
+                        &mut fmt,
+                        &mut events_tla,
+                    );
+                }
+                BorrowEvent::FnEnd { .. } => {}
+            }
+
             let tla_op = match event {
                 BorrowEvent::Alloc { alloc_id, alloc_size, tag } => {
+                    if let Some(tag) = tag {
+                        if emitted_allocs.contains(tag) {
+                            continue;
+                        }
+                        emitted_allocs.insert(*tag);
+                    }
                     let t = fmt.get_tag(*tag);
                     let locs = fmt.get_locations(*alloc_id, 0, alloc_size.bytes());
-                    format!("Op_Alloc({t}, {locs})")
+                    let a = fmt.get_alloc(*alloc_id);
+                    format!("Op_Alloc({t}, {locs}, {a})")
                 }
                 BorrowEvent::Dealloc { alloc_id, alloc_size, tag } => {
                     let t = fmt.get_tag(*tag);
                     let locs = fmt.get_locations(*alloc_id, 0, alloc_size.bytes());
-                    format!("Op_Dealloc({t}, {locs})")
+                    let a = fmt.get_alloc(*alloc_id);
+                    format!("Op_Dealloc({t}, {locs}, {a})")
                 }
                 BorrowEvent::Access { kind, alloc_id, range, tag } => {
                     let k = match kind {
@@ -213,8 +333,10 @@ impl Logger {
                         AccessKind::Write => "Write",
                     };
                     let t = fmt.get_tag(*tag);
-                    let locs = fmt.get_locations(*alloc_id, range.start.bytes(), range.size.bytes());
-                    format!("Op_Access({k}, {t}, {locs})")
+                    let locs =
+                        fmt.get_locations(*alloc_id, range.start.bytes(), range.size.bytes());
+                    let a = fmt.get_alloc(*alloc_id);
+                    format!("Op_Access({k}, {t}, {locs}, {a})")
                 }
                 BorrowEvent::Retag { perm, alloc_id, range, old_tag, new_tag, im, protector } => {
                     let p = match perm {
@@ -222,12 +344,14 @@ impl Logger {
                         PointerType::RawConst => "RawConst",
                         PointerType::Shared => "Shared",
                         PointerType::Mut => "Mut",
-                        PointerType::TwoPhase => "TwoPhase", 
-                        PointerType::InPlaceFnPassing => "InPlaceFnPassing", 
+                        PointerType::TwoPhase => "TwoPhase",
+                        PointerType::InPlaceFnPassing => "InPlaceFnPassing",
                     };
                     let t_old = fmt.get_tag(*old_tag);
                     let t_new = fmt.get_tag(*new_tag);
-                    let locs = fmt.get_locations(*alloc_id, range.start.bytes(), range.size.bytes());
+                    let locs =
+                        fmt.get_locations(*alloc_id, range.start.bytes(), range.size.bytes());
+                    let a = fmt.get_alloc(*alloc_id);
                     let i = match im {
                         IMKind::Normal => "Normal",
                         IMKind::IM => "IM",
@@ -237,7 +361,7 @@ impl Logger {
                         Protector::Weak(f) => format!("Weak({})", fmt.get_fn(*f)),
                         Protector::None => "NONE".to_string(),
                     };
-                    format!("Op_Retag({p}, {t_old}, {locs}, {t_new}, {i}, {prot})")
+                    format!("Op_Retag({p}, {t_old}, {locs}, {t_new}, {i}, {prot}, {a})")
                 }
                 BorrowEvent::FnEnd { fn_id } => {
                     let f = fmt.get_fn(*fn_id);
@@ -252,7 +376,7 @@ impl Logger {
             events_tla.push(format!("<<{tla_op}>>"));
         }
 
-        // Format the pending TLA sequence 
+        // Format the pending TLA sequence
         let pending_str = if events_tla.is_empty() {
             "           << >>".to_string()
         } else {
@@ -265,11 +389,8 @@ impl Logger {
         };
 
         // Determine the expected UB property based on the execution status
-        let property_str = if status.is_none() {
-            "[](UB = TRUE => pending = << >>)"
-        } else {
-            "[](UB = FALSE)"
-        };
+        let property_str =
+            if status.is_none() { "[](UB = TRUE => pending = << >>)" } else { "[](UB = FALSE)" };
 
         // Outputting the exact TLA+ format
         let tla_spec = format!(
@@ -375,6 +496,9 @@ pub struct GlobalStateInner {
     /// The root tag is the one used for the initial pointer.
     /// We need this in a separate table to handle cyclic statics.
     root_ptr_tags: FxHashMap<AllocId, BorTag>,
+    /// Redirects MIR-visible tags that do not exist in the active model back to
+    /// the semantic tag the model should use.
+    tag_redirects: FxHashMap<BorTag, BorTag>,
     /// All currently protected tags.
     /// We add tags to this when they are created with a protector in `reborrow`, and
     /// we remove tags from this when the call which is protecting them returns, in
@@ -431,6 +555,7 @@ impl GlobalStateInner {
             borrow_tracker_method,
             next_ptr_tag: BorTag::one(),
             root_ptr_tags: FxHashMap::default(),
+            tag_redirects: FxHashMap::default(),
             protected_tags: FxHashMap::default(),
             tracked_pointer_tags,
             event_log: Logger::new(),
@@ -446,7 +571,24 @@ impl GlobalStateInner {
         id
     }
 
-    /// generates a new function call id and adds it to the callstack. 
+    pub fn resolve_tag(&self, mut tag: BorTag) -> BorTag {
+        while let Some(next) = self.tag_redirects.get(&tag).copied() {
+            if next == tag {
+                break;
+            }
+            tag = next;
+        }
+        tag
+    }
+
+    pub fn resolve_provenance_extra(&self, prov: ProvenanceExtra) -> ProvenanceExtra {
+        match prov {
+            ProvenanceExtra::Concrete(tag) => ProvenanceExtra::Concrete(self.resolve_tag(tag)),
+            ProvenanceExtra::Wildcard => ProvenanceExtra::Wildcard,
+        }
+    }
+
+    /// generates a new function call id and adds it to the callstack.
     fn new_fid(&mut self) -> u64 {
         let id = self.next_fn_id;
         self.next_fn_id += 1;
@@ -454,14 +596,14 @@ impl GlobalStateInner {
     }
 
     pub fn new_frame(&mut self) -> FrameState {
-        FrameState { protected_tags: SmallVec::new(), fn_id: self.new_fid()}
+        FrameState { protected_tags: SmallVec::new(), fn_id: self.new_fid() }
     }
 
     fn end_call(&mut self, frame: &machine::FrameExtra<'_>) {
         if self.log_enabled {
-            let fn_id = frame.borrow_tracker.as_ref()
-                .expect("we should have borrow tracking data").fn_id;
-            self.event_log.push(BorrowEvent::FnEnd {fn_id});
+            let fn_id =
+                frame.borrow_tracker.as_ref().expect("we should have borrow tracking data").fn_id;
+            self.event_log.push(BorrowEvent::FnEnd { fn_id });
         }
 
         for (_, tag) in &frame
@@ -494,10 +636,14 @@ impl GlobalStateInner {
         self.root_ptr_tags.retain(|id, _| allocs.is_live(*id));
     }
 
+    pub fn remove_unreachable_tags(&mut self, live_tags: &FxHashSet<BorTag>) {
+        self.tag_redirects
+            .retain(|tag, target| live_tags.contains(tag) || live_tags.contains(target));
+    }
+
     pub fn borrow_tracker_method(&self) -> BorrowTrackerMethod {
         self.borrow_tracker_method
     }
-    
 }
 
 /// Which borrow tracking method to use
@@ -509,7 +655,7 @@ pub enum BorrowTrackerMethod {
     TreeBorrows(TreeBorrowsParams),
     /// Check if mutability rules are followed
     MutabilityTracker,
-    // Disable any cast of mut to const 
+    // Disable any cast of mut to const
     DisableMutToConst,
 }
 
@@ -544,8 +690,8 @@ impl GlobalStateInner {
 
         // Borrow event logging
         if self.log_enabled {
-            let tag = Some(self.root_ptr_tag(id, machine));
-            self.event_log.push(BorrowEvent::Alloc {alloc_id: id, alloc_size, tag});
+            let tag = Some(LogTag::Real(self.root_ptr_tag(id, machine)));
+            self.event_log.push(BorrowEvent::Alloc { alloc_id: id, alloc_size, tag });
         }
 
         match self.borrow_tracker_method {
@@ -557,12 +703,128 @@ impl GlobalStateInner {
                 AllocState::TreeBorrows(Box::new(RefCell::new(Tree::new_allocation(
                     id, alloc_size, self, kind, machine,
                 )))),
-            BorrowTrackerMethod::MutabilityTracker => 
-                todo!(),
+            BorrowTrackerMethod::MutabilityTracker => todo!(),
             BorrowTrackerMethod::DisableMutToConst =>
                 AllocState::Disable(Box::new(RefCell::new(ConstMut::new_allocation()))),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub enum ReborrowKind {
+    RefOrRaw(RetagKind),
+    Box(RetagKind),
+    ProtectPlace,
+}
+
+fn reborrow_protector_kind<'tcx>(
+    ptr_type: Ty<'tcx>,
+    info: RetagInfo,
+    cx: &MiriInterpCx<'tcx>,
+) -> Option<ProtectorKind> {
+    match info.cause {
+        RetagCause::InPlaceFnPassing => Some(ProtectorKind::StrongProtector),
+        RetagCause::FnEntry => {
+            if info.is_box {
+                ptr_type
+                    .builtin_deref(true)
+                    .unwrap()
+                    .is_unpin(*cx.tcx, cx.typing_env())
+                    .then_some(ProtectorKind::WeakProtector)
+            } else {
+                match ptr_type.kind() {
+                    ty::Ref(_, pointee, Mutability::Mut) =>
+                        pointee
+                            .is_unpin(*cx.tcx, cx.typing_env())
+                            .then_some(ProtectorKind::StrongProtector),
+                    ty::Ref(_, _, Mutability::Not) => Some(ProtectorKind::StrongProtector),
+                    ty::Adt(adt, _) if adt.is_box() =>
+                        ptr_type
+                            .builtin_deref(true)
+                            .unwrap()
+                            .is_unpin(*cx.tcx, cx.typing_env())
+                            .then_some(ProtectorKind::WeakProtector),
+                    _ => None,
+                }
+            }
+        }
+        RetagCause::Normal | RetagCause::TwoPhase => None,
+    }
+}
+
+fn retag_pointer_type(ptr_type: Ty<'_>, info: RetagInfo) -> PointerType {
+    if info.is_box {
+        return PointerType::Mut;
+    }
+
+    match info.cause {
+        RetagCause::TwoPhase => PointerType::TwoPhase,
+        RetagCause::InPlaceFnPassing => PointerType::InPlaceFnPassing,
+        _ =>
+            match ptr_type.kind() {
+                ty::Ref(_, _, Mutability::Mut) => PointerType::Mut,
+                ty::Ref(_, _, Mutability::Not) => PointerType::Shared,
+                ty::RawPtr(_, Mutability::Mut) => PointerType::RawMut,
+                ty::RawPtr(_, Mutability::Not) => PointerType::RawConst,
+                ty::Adt(adt, _) if adt.is_box() => PointerType::Mut,
+                _ => PointerType::RawMut,
+            },
+    }
+}
+
+fn retag_im_kind<'tcx>(ptr_type: Ty<'tcx>, cx: &MiriInterpCx<'tcx>) -> IMKind {
+    match ptr_type.kind() {
+        ty::Ref(_, pointee_ty, Mutability::Not)
+            if !pointee_ty.is_freeze(*cx.tcx, cx.typing_env()) =>
+            IMKind::IM,
+        _ => IMKind::Normal,
+    }
+}
+
+pub(crate) fn log_retag_event<'tcx>(
+    cx: &MiriInterpCx<'tcx>,
+    alloc_id: AllocId,
+    base_offset: Size,
+    size: Size,
+    old_tag: ProvenanceExtra,
+    new_tag: LogTag,
+    protector_kind: Option<ProtectorKind>,
+    info: RetagInfo,
+    ptr_type: Ty<'tcx>,
+) {
+    let Some(global) = cx.machine.borrow_tracker.as_ref() else {
+        return;
+    };
+    if !global.borrow().log_enabled {
+        return;
+    }
+
+    let old_tag = match old_tag {
+        ProvenanceExtra::Concrete(tag) => Some(LogTag::Real(tag)),
+        ProvenanceExtra::Wildcard => None,
+    };
+    let protector = match protector_kind {
+        Some(ProtectorKind::StrongProtector) => {
+            let fn_id = cx.frame().extra.borrow_tracker.as_ref().unwrap().fn_id;
+            Protector::Strong(fn_id)
+        }
+        Some(ProtectorKind::WeakProtector) => {
+            let fn_id = cx.frame().extra.borrow_tracker.as_ref().unwrap().fn_id;
+            Protector::Weak(fn_id)
+        }
+        None => Protector::None,
+    };
+
+    global.borrow_mut().event_log.push(BorrowEvent::Retag {
+        perm: retag_pointer_type(ptr_type, info),
+        alloc_id,
+        range: alloc_range(base_offset, size),
+        old_tag,
+        new_tag: Some(new_tag),
+        im: retag_im_kind(ptr_type, cx),
+        protector,
+    });
 }
 
 impl<'tcx> EvalContextExt<'tcx> for crate::MiriInterpCx<'tcx> {}
@@ -576,13 +838,25 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         let this = self.eval_context_mut();
 
         let method = this.machine.borrow_tracker.as_ref().unwrap().borrow().borrow_tracker_method;
-        match method {
-            BorrowTrackerMethod::StackedBorrows => this.sb_retag_ptr_value(kind, val),
-            BorrowTrackerMethod::TreeBorrows { .. } => this.tb_retag_ptr_value(kind, val),
-            BorrowTrackerMethod::MutabilityTracker => todo!(),
-            BorrowTrackerMethod::DisableMutToConst => this.ds_retag_ptr_value(kind, val),
+        let info = RetagInfo {
+            cause: match kind {
+                RetagKind::TwoPhase => RetagCause::TwoPhase,
+                RetagKind::FnEntry => unreachable!(),
+                RetagKind::Raw | RetagKind::Default => RetagCause::Normal,
+            },
+            in_field: false,
+            is_box: false,
+        };
+        match val.layout.ty.kind() {
+            ty::Ref(..) | ty::RawPtr(..) =>
+                match method {
+                    BorrowTrackerMethod::DisableMutToConst => this.ds_retag_ptr_value(kind, val),
+                    BorrowTrackerMethod::MutabilityTracker => todo!(),
+                    BorrowTrackerMethod::StackedBorrows | BorrowTrackerMethod::TreeBorrows(_) =>
+                        this.retag_reference(val, ReborrowKind::RefOrRaw(kind), info),
+                },
+            _ => interp_ok(val.clone()),
         }
-
     }
 
     fn retag_place_contents(
@@ -593,11 +867,90 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         let _trace = enter_trace_span!(borrow_tracker::retag_place_contents, ?kind, ?place);
         let this = self.eval_context_mut();
         let method = this.machine.borrow_tracker.as_ref().unwrap().borrow().borrow_tracker_method;
-        match method {
-            BorrowTrackerMethod::StackedBorrows => this.sb_retag_place_contents(kind, place),
-            BorrowTrackerMethod::TreeBorrows { .. } => this.tb_retag_place_contents(kind, place),
-            BorrowTrackerMethod::MutabilityTracker => todo!(),
+        let retag_cause = match kind {
+            RetagKind::TwoPhase => unreachable!(),
+            RetagKind::FnEntry => RetagCause::FnEntry,
+            RetagKind::Default | RetagKind::Raw => RetagCause::Normal,
+        };
+        return match method {
             BorrowTrackerMethod::DisableMutToConst => this.ds_retag_place_contents(kind, place),
+            BorrowTrackerMethod::MutabilityTracker => todo!(),
+            BorrowTrackerMethod::StackedBorrows | BorrowTrackerMethod::TreeBorrows(_) => {
+                let mut visitor = RetagVisitor { ecx: this, kind, retag_cause, in_field: false };
+                visitor.visit_value(place)
+            }
+        };
+
+        struct RetagVisitor<'ecx, 'tcx> {
+            ecx: &'ecx mut MiriInterpCx<'tcx>,
+            kind: RetagKind,
+            retag_cause: RetagCause,
+            in_field: bool,
+        }
+
+        impl<'ecx, 'tcx> RetagVisitor<'ecx, 'tcx> {
+            #[inline(always)]
+            fn retag_ptr_inplace(
+                &mut self,
+                place: &PlaceTy<'tcx>,
+                reborrow_kind: ReborrowKind,
+                is_box: bool,
+            ) -> InterpResult<'tcx> {
+                let val = self.ecx.read_immediate(&self.ecx.place_to_op(place)?)?;
+                let val = self.ecx.retag_reference(
+                    &val,
+                    reborrow_kind,
+                    RetagInfo { cause: self.retag_cause, in_field: self.in_field, is_box },
+                )?;
+                self.ecx.write_immediate(*val, place)?;
+                interp_ok(())
+            }
+        }
+
+        impl<'ecx, 'tcx> ValueVisitor<'tcx, MiriMachine<'tcx>> for RetagVisitor<'ecx, 'tcx> {
+            type V = PlaceTy<'tcx>;
+
+            #[inline(always)]
+            fn ecx(&self) -> &MiriInterpCx<'tcx> {
+                self.ecx
+            }
+
+            fn visit_box(&mut self, box_ty: Ty<'tcx>, place: &PlaceTy<'tcx>) -> InterpResult<'tcx> {
+                if box_ty.is_box_global(*self.ecx.tcx) {
+                    self.retag_ptr_inplace(place, ReborrowKind::Box(self.kind), true)?;
+                }
+                interp_ok(())
+            }
+
+            fn visit_value(&mut self, place: &PlaceTy<'tcx>) -> InterpResult<'tcx> {
+                if place.layout.is_sized() && place.layout.size < self.ecx.pointer_size() {
+                    return interp_ok(());
+                }
+
+                match place.layout.ty.kind() {
+                    ty::Ref(..) => {
+                        self.retag_ptr_inplace(place, ReborrowKind::RefOrRaw(self.kind), false)?;
+                    }
+                    ty::RawPtr(_, _) =>
+                        if self.kind == RetagKind::Raw {
+                            self.retag_ptr_inplace(
+                                place,
+                                ReborrowKind::RefOrRaw(self.kind),
+                                false,
+                            )?;
+                        },
+                    ty::Adt(adt, _) if adt.is_box() => {
+                        self.walk_value(place)?;
+                    }
+                    _ => {
+                        let in_field = mem::replace(&mut self.in_field, true);
+                        self.walk_value(place)?;
+                        self.in_field = in_field;
+                    }
+                }
+
+                interp_ok(())
+            }
         }
     }
 
@@ -606,61 +959,196 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         let this = self.eval_context_mut();
         let method = this.machine.borrow_tracker.as_ref().unwrap().borrow().borrow_tracker_method;
         match method {
-            BorrowTrackerMethod::StackedBorrows => this.sb_protect_place(place),
-            BorrowTrackerMethod::TreeBorrows { .. } => this.tb_protect_place(place),
-            BorrowTrackerMethod::MutabilityTracker => {
-                this.tcx.tcx.dcx().warn("Mutability tracker does not support place protection");
-                interp_ok(place.clone())
-            },
-            BorrowTrackerMethod::DisableMutToConst => {
-                // this.tcx.tcx.dcx().warn("Disable Const to Mut does not support place protection");
-                interp_ok(place.clone())
-            },
+            BorrowTrackerMethod::DisableMutToConst | BorrowTrackerMethod::MutabilityTracker =>
+                interp_ok(place.clone()),
+            BorrowTrackerMethod::StackedBorrows | BorrowTrackerMethod::TreeBorrows(_) =>
+                this.retag_place(
+                    place,
+                    ReborrowKind::ProtectPlace,
+                    RetagInfo {
+                        cause: RetagCause::InPlaceFnPassing,
+                        in_field: false,
+                        is_box: false,
+                    },
+                    place.layout.ty,
+                ),
         }
     }
 
-    // fn protect_place(&mut self, place: &MPlaceTy<'tcx>) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
-    //     let _trace = enter_trace_span!(borrow_tracker::protect_place, ?place);
-    //     let this = self.eval_context_mut();
-    //     let method = this.machine.borrow_tracker.as_ref().unwrap().borrow().borrow_tracker_method;
-    //     match method {
-    //         BorrowTrackerMethod::StackedBorrows => {
-    //             let this = self.eval_context_mut();
+    fn retag_place(
+        &mut self,
+        place: &MPlaceTy<'tcx>,
+        kind: ReborrowKind,
+        info: RetagInfo, // diagnostics info about this retag
+        ptr_type: Ty<'tcx>,
+    ) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
+        self.reborrow(place, kind, info, ptr_type)
+    }
 
-    //             // Retag it. With protection! That is the entire point.
-    //             let new_perm = stacked_borrows::NewPermission::Uniform {
-    //                 perm: Permission::Unique,
-    //                 access: Some(AccessKind::Write),
-    //                 protector: Some(ProtectorKind::StrongProtector),
-    //             };
-    //             this.sb_retag_place(
-    //                 place,
-    //                 new_perm,
-    //                 RetagInfo { cause: RetagCause::InPlaceFnPassing, in_field: false, is_box: false},
-    //                 place.layout.ty, // dummy val
-    //             )
-    //         },
-    //         BorrowTrackerMethod::TreeBorrows { .. } => {
-    //             let this = self.eval_context_mut();
+    fn retag_reference(
+        &mut self,
+        val: &ImmTy<'tcx>,
+        kind: ReborrowKind,
+        info: RetagInfo,
+    ) -> InterpResult<'tcx, ImmTy<'tcx>> {
+        let this = self.eval_context_mut();
+        let place = this.ref_to_mplace(val)?;
+        let new_place = this.retag_place(&place, kind, info, val.layout.ty)?;
+        interp_ok(ImmTy::from_immediate(new_place.to_ref(this), val.layout))
+    }
 
-    //             // Retag it. With protection! That is the entire point.
-    //             let new_perm = tree_borrows::NewPermission {
-    //                 // Note: If we are creating a protected Reserved, which can
-    //                 // never be ReservedIM, the value of the `ty_is_freeze`
-    //                 // argument doesn't matter
-    //                 // (`ty_is_freeze || true` in `new_reserved` will always be `true`).
-    //                 freeze_perm: tree_borrows::perms::Permission::new_reserved_frz(),
-    //                 freeze_access: true,
-    //                 nonfreeze_perm: tree_borrows::perms::Permission::new_reserved_frz(),
-    //                 nonfreeze_access: true,
-    //                 outside_perm: tree_borrows::perms::Permission::new_reserved_frz(),
-    //                 protector: Some(ProtectorKind::StrongProtector),
-    //             };
-    //             this.tb_retag_place(place, new_perm)
-    //         },
-    //         _ => interp_ok(place.clone()),
-    //     }
-    // }
+    fn reborrow(
+        &mut self,
+        place: &MPlaceTy<'tcx>,
+        kind: ReborrowKind,
+        info: RetagInfo,
+        ptr_type: Ty<'tcx>,
+    ) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
+        let this = self.eval_context_mut();
+        let method = this.machine.borrow_tracker.as_ref().unwrap().borrow().borrow_tracker_method;
+        let protector = reborrow_protector_kind(ptr_type, info, this);
+        let size = match method {
+            BorrowTrackerMethod::StackedBorrows => {
+                let size = this.size_and_align_of_val(place)?.map(|(size, _)| size);
+                let Some(size) = size else {
+                    static DEDUP: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !DEDUP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        this.emit_diagnostic(NonHaltingDiagnostic::ExternTypeReborrow);
+                    }
+                    return interp_ok(place.clone());
+                };
+                size
+            }
+            BorrowTrackerMethod::TreeBorrows(_) => {
+                let size = this
+                    .size_and_align_of_val(place)?
+                    .map(|(size, _)| size)
+                    .unwrap_or(place.layout.size);
+                let should_reborrow = match kind {
+                    ReborrowKind::RefOrRaw(_) =>
+                        match ptr_type.kind() {
+                            ty::Ref(_, pointee, mutability) =>
+                                !matches!(mutability, Mutability::Mut)
+                                    || pointee.is_unpin(*this.tcx, this.typing_env()),
+                            ty::RawPtr(_, _) => false,
+                            _ => bug!("unexpected type in tree borrows reborrow: {}", ptr_type),
+                        },
+                    ReborrowKind::Box(_) => {
+                        let pointee = ptr_type.builtin_deref(true).unwrap();
+                        pointee.is_unpin(*this.tcx, this.typing_env())
+                    }
+                    ReborrowKind::ProtectPlace => true,
+                };
+                if !should_reborrow {
+                    let loc = if size == Size::ZERO {
+                        match this.ptr_try_get_alloc_id(place.ptr(), 0) {
+                            Ok((alloc_id, base_offset, orig_tag)) =>
+                                Some((alloc_id, base_offset, orig_tag)),
+                            Err(_) => None,
+                        }
+                    } else {
+                        let (alloc_id, base_offset, orig_tag) =
+                            this.ptr_get_alloc_id(place.ptr(), 0)?;
+                        Some((alloc_id, base_offset, orig_tag))
+                    };
+                    let new_tag = this.machine.borrow_tracker.as_mut().unwrap().get_mut().new_ptr();
+                    if let Some((alloc_id, base_offset, orig_tag)) = loc {
+                        log_retag_event(
+                            this,
+                            alloc_id,
+                            base_offset,
+                            size,
+                            orig_tag,
+                            LogTag::Real(new_tag),
+                            protector,
+                            info,
+                            ptr_type,
+                        );
+                    }
+                    return interp_ok(place.clone());
+                }
+
+                size
+            }
+            BorrowTrackerMethod::MutabilityTracker | BorrowTrackerMethod::DisableMutToConst =>
+                return interp_ok(place.clone()),
+        };
+        trace!("Creating new permission with size {:?}", size);
+        let new_tag = this.machine.borrow_tracker.as_mut().unwrap().get_mut().new_ptr();
+
+        this.check_ptr_access(place.ptr(), size, CheckInAllocMsg::Dereferenceable)?;
+
+        let loc = if size == Size::ZERO {
+            match this.ptr_try_get_alloc_id(place.ptr(), 0) {
+                Ok((alloc_id, base_offset, orig_tag)) => Some((alloc_id, base_offset, orig_tag)),
+                Err(_) => None,
+            }
+        } else {
+            let (alloc_id, base_offset, orig_tag) = this.ptr_get_alloc_id(place.ptr(), 0)?;
+            Some((alloc_id, base_offset, orig_tag))
+        };
+
+        match loc {
+            Some((alloc_id, base_offset, orig_tag)) => {
+                trace!(
+                    "reborrow: reference {:?} derived from {:?} (pointee {}): {:?}, size {}",
+                    new_tag,
+                    orig_tag,
+                    place.layout.ty,
+                    interpret::Pointer::new(alloc_id, base_offset),
+                    size.bytes()
+                );
+                let register_protector = match method {
+                    BorrowTrackerMethod::StackedBorrows => size != Size::ZERO,
+                    BorrowTrackerMethod::TreeBorrows(_) => true,
+                    BorrowTrackerMethod::MutabilityTracker
+                    | BorrowTrackerMethod::DisableMutToConst => false,
+                };
+                if register_protector {
+                    if let Some(protect) = protector {
+                        this.frame_mut()
+                            .extra
+                            .borrow_tracker
+                            .as_mut()
+                            .unwrap()
+                            .protected_tags
+                            .push((alloc_id, new_tag));
+                        this.machine
+                            .borrow_tracker
+                            .as_mut()
+                            .unwrap()
+                            .get_mut()
+                            .protected_tags
+                            .insert(new_tag, protect);
+                    }
+                }
+            }
+            None => {
+                trace!(
+                    "reborrow of size 0: reference {:?} derived from {:?} (pointee {})",
+                    new_tag,
+                    place.ptr(),
+                    place.layout.ty,
+                );
+            }
+        }
+
+        match method {
+            BorrowTrackerMethod::StackedBorrows =>
+                this.sb_reborrow(place, loc, size, kind, ptr_type, new_tag, protector, info)?,
+            BorrowTrackerMethod::TreeBorrows(_) =>
+                this.tb_reborrow(place, loc, size, kind, ptr_type, new_tag, protector, info)?,
+            _ => unreachable!("non-borrow-tracker model should have returned earlier"),
+        }
+
+        let new_prov = match loc {
+            Some((alloc_id, _, _)) => Some(Provenance::Concrete { alloc_id, tag: new_tag }),
+            None => place.ptr().provenance,
+        };
+
+        interp_ok(place.clone().map_provenance(|_| new_prov.unwrap()))
+    }
 
     fn expose_tag(&self, alloc_id: AllocId, tag: BorTag) -> InterpResult<'tcx> {
         let _trace =
@@ -672,8 +1160,13 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             let kind = this.get_alloc_info(alloc_id).kind;
             match kind {
                 AllocKind::LiveData => {
-                    this.machine.borrow_tracker.as_ref().unwrap().borrow_mut()
-                        .event_log.push(BorrowEvent::Expose { alloc_id, tag });
+                    this.machine
+                        .borrow_tracker
+                        .as_ref()
+                        .unwrap()
+                        .borrow_mut()
+                        .event_log
+                        .push(BorrowEvent::Expose { alloc_id, tag: LogTag::Real(tag) });
                 }
                 _ => (),
             }
@@ -706,11 +1199,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             BorrowTrackerMethod::MutabilityTracker => {
                 this.tcx.tcx.dcx().warn("Mutability tracker does not support named pointers; `miri_pointer_name` is a no-op");
                 interp_ok(())
-            },
+            }
             BorrowTrackerMethod::DisableMutToConst => {
                 this.tcx.tcx.dcx().warn("Disable Mut to Const does not support named pointers; `miri_pointer_name` is a no-op");
                 interp_ok(())
-            },
+            }
         }
     }
 
@@ -832,12 +1325,11 @@ impl AllocState {
         machine: &MiriMachine<'tcx>,
     ) -> InterpResult<'tcx> {
         let _trace = enter_trace_span!(borrow_tracker::before_memory_read, alloc_id = alloc_id.0);
-        
+
         // Borrow event logging
-        
         let tag = match prov_extra {
-            ProvenanceExtra::Concrete(t) => Some(t),
-            ProvenanceExtra::Wildcard => None,  
+            ProvenanceExtra::Concrete(tag) => Some(LogTag::Real(tag)),
+            ProvenanceExtra::Wildcard => None,
         };
         if let Some(tmp) = &machine.borrow_tracker {
             let mut bt = tmp.borrow_mut();
@@ -854,14 +1346,21 @@ impl AllocState {
         match self {
             AllocState::StackedBorrows(sb) =>
                 sb.borrow_mut().before_memory_read(alloc_id, prov_extra, range, machine),
-            AllocState::TreeBorrows(tb) =>
+            AllocState::TreeBorrows(tb) => {
+                let prov_extra = machine
+                    .borrow_tracker
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .resolve_provenance_extra(prov_extra);
                 tb.borrow_mut().before_memory_access(
                     AccessKind::Read,
                     alloc_id,
                     prov_extra,
                     range,
                     machine,
-                ),
+                )
+            }
             AllocState::Disable(_) => interp_ok(()),
         }
     }
@@ -877,8 +1376,8 @@ impl AllocState {
 
         // Borrow event logging
         let tag = match prov_extra {
-            ProvenanceExtra::Concrete(t) => Some(t),
-            ProvenanceExtra::Wildcard => None,  
+            ProvenanceExtra::Concrete(tag) => Some(LogTag::Real(tag)),
+            ProvenanceExtra::Wildcard => None,
         };
         if let Some(tmp) = &machine.borrow_tracker {
             let mut bt = tmp.borrow_mut();
@@ -895,15 +1394,23 @@ impl AllocState {
         match self {
             AllocState::StackedBorrows(sb) =>
                 sb.get_mut().before_memory_write(alloc_id, prov_extra, range, machine),
-            AllocState::TreeBorrows(tb) =>
+            AllocState::TreeBorrows(tb) => {
+                let prov_extra = machine
+                    .borrow_tracker
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .resolve_provenance_extra(prov_extra);
                 tb.get_mut().before_memory_access(
                     AccessKind::Write,
                     alloc_id,
                     prov_extra,
                     range,
                     machine,
-                ),
-            AllocState::Disable(ds) => ds.get_mut().before_memory_write(alloc_id, prov_extra, range, machine),
+                )
+            }
+            AllocState::Disable(ds) =>
+                ds.get_mut().before_memory_write(alloc_id, prov_extra, range, machine),
         }
     }
 
@@ -916,28 +1423,32 @@ impl AllocState {
     ) -> InterpResult<'tcx> {
         let _trace =
             enter_trace_span!(borrow_tracker::before_memory_deallocation, alloc_id = alloc_id.0);
-        
+
         // Borrow event logging
         let tag = match prov_extra {
-            ProvenanceExtra::Concrete(t) => Some(t),
-            ProvenanceExtra::Wildcard => None,  
+            ProvenanceExtra::Concrete(tag) => Some(LogTag::Real(tag)),
+            ProvenanceExtra::Wildcard => None,
         };
         if let Some(tmp) = &machine.borrow_tracker {
             let mut bt = tmp.borrow_mut();
             if bt.log_enabled {
-                bt.event_log.push(BorrowEvent::Dealloc { 
-                    alloc_id, 
-                    alloc_size: size, 
-                    tag });
+                bt.event_log.push(BorrowEvent::Dealloc { alloc_id, alloc_size: size, tag });
             }
         }
-        
+
         match self {
             AllocState::StackedBorrows(sb) =>
                 sb.get_mut().before_memory_deallocation(alloc_id, prov_extra, size, machine),
-            AllocState::TreeBorrows(tb) =>
-                tb.get_mut().before_memory_deallocation(alloc_id, prov_extra, size, machine),
-            AllocState::Disable(ds) => 
+            AllocState::TreeBorrows(tb) => {
+                let prov_extra = machine
+                    .borrow_tracker
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .resolve_provenance_extra(prov_extra);
+                tb.get_mut().before_memory_deallocation(alloc_id, prov_extra, size, machine)
+            }
+            AllocState::Disable(ds) =>
                 ds.get_mut().before_memory_deallocation(alloc_id, prov_extra, size, machine),
         }
     }
@@ -966,8 +1477,10 @@ impl AllocState {
         );
         match self {
             AllocState::StackedBorrows(_sb) => interp_ok(()),
-            AllocState::TreeBorrows(tb) =>
-                tb.borrow_mut().release_protector(machine, global, tag, alloc_id),
+            AllocState::TreeBorrows(tb) => {
+                let tag = global.borrow().resolve_tag(tag);
+                tb.borrow_mut().release_protector(machine, global, tag, alloc_id)
+            }
             AllocState::Disable(_) => interp_ok(()),
         }
     }

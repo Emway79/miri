@@ -5,9 +5,8 @@ pub mod diagnostics;
 mod item;
 mod stack;
 
+use std::cmp;
 use std::fmt::Write;
-use std::sync::atomic::AtomicBool;
-use std::{cmp, mem};
 
 use rustc_abi::Size;
 use rustc_data_structures::fx::FxHashSet;
@@ -15,13 +14,13 @@ use rustc_middle::mir::{Mutability, RetagKind};
 use rustc_middle::ty::layout::HasTypingEnv;
 use rustc_middle::ty::{self, Ty};
 
-use self::diagnostics::{RetagCause, RetagInfo};
+use self::diagnostics::RetagInfo;
 pub use self::item::{Item, Permission};
 pub use self::stack::Stack;
 use crate::borrow_tracker::stacked_borrows::diagnostics::{
     AllocHistory, DiagnosticCx, DiagnosticCxBuilder,
 };
-use crate::borrow_tracker::{AccessKind, BorrowEvent, GlobalStateInner, IMKind, PointerType, Protector, ProtectorKind};
+use crate::borrow_tracker::{AccessKind, GlobalStateInner, ProtectorKind};
 use crate::concurrency::data_race::{NaReadType, NaWriteType};
 use crate::*;
 
@@ -59,7 +58,11 @@ pub enum NewPermission {
 impl NewPermission {
     /// A key function: determine the permissions to grant at a retag for the given kind of
     /// reference/pointer.
-    fn from_ref_ty<'tcx>(ty: Ty<'tcx>, kind: RetagKind, cx: &crate::MiriInterpCx<'tcx>) -> Self {
+    pub(crate) fn from_ref_ty<'tcx>(
+        ty: Ty<'tcx>,
+        kind: RetagKind,
+        cx: &crate::MiriInterpCx<'tcx>,
+    ) -> Self {
         let protector = (kind == RetagKind::FnEntry).then_some(ProtectorKind::StrongProtector);
         match ty.kind() {
             ty::Ref(_, pointee, Mutability::Mut) => {
@@ -126,7 +129,11 @@ impl NewPermission {
         }
     }
 
-    fn from_box_ty<'tcx>(ty: Ty<'tcx>, kind: RetagKind, cx: &crate::MiriInterpCx<'tcx>) -> Self {
+    pub(crate) fn from_box_ty<'tcx>(
+        ty: Ty<'tcx>,
+        kind: RetagKind,
+        cx: &crate::MiriInterpCx<'tcx>,
+    ) -> Self {
         // `ty` is not the `Box` but the field of the Box with this pointer (due to allocator handling).
         let pointee = ty.builtin_deref(true).unwrap();
         if pointee.is_unpin(*cx.tcx, cx.typing_env()) {
@@ -147,7 +154,7 @@ impl NewPermission {
         }
     }
 
-    fn protector(&self) -> Option<ProtectorKind> {
+    pub(crate) fn protector(&self) -> Option<ProtectorKind> {
         match self {
             NewPermission::Uniform { protector, .. } => *protector,
             NewPermission::FreezeSensitive { freeze_protector, .. } => *freeze_protector,
@@ -588,213 +595,104 @@ pub trait EvalContextPrivExt<'tcx, 'ecx>: crate::MiriInterpCxExt<'tcx> {
     fn sb_reborrow(
         &mut self,
         place: &MPlaceTy<'tcx>,
+        loc: Option<(AllocId, Size, ProvenanceExtra)>,
         size: Size,
-        new_perm: NewPermission,
-        new_tag: BorTag,
-        retag_info: RetagInfo, // diagnostics info about this retag
+        kind: crate::borrow_tracker::ReborrowKind,
         ptr_type: Ty<'tcx>,
-    ) -> InterpResult<'tcx, Option<Provenance>> {
+        new_tag: BorTag,
+        protector: Option<crate::borrow_tracker::ProtectorKind>,
+        retag_info: RetagInfo,
+    ) -> InterpResult<'tcx> {
         let this = self.eval_context_mut();
-        // Ensure we bail out if the pointer goes out-of-bounds (see miri#1050).
-        this.check_ptr_access(place.ptr(), size, CheckInAllocMsg::Dereferenceable)?;
-
-        // It is crucial that this gets called on all code paths, to ensure we track tag creation.
-        let log_creation = |this: &MiriInterpCx<'tcx>,
-                            loc: Option<(AllocId, Size, ProvenanceExtra)>| // alloc_id, base_offset, orig_tag
-         -> InterpResult<'tcx> {
-            let global = this.machine.borrow_tracker.as_ref().unwrap().borrow();
-            let ty = place.layout.ty;
-            if global.tracked_pointer_tags.contains(&new_tag) {
-                let mut kind_str = String::new();
-                match new_perm {
-                    NewPermission::Uniform { perm, .. } =>
-                        write!(kind_str, "{perm:?} permission").unwrap(),
-                    NewPermission::FreezeSensitive { freeze_perm, .. } if ty.is_freeze(*this.tcx, this.typing_env()) =>
-                        write!(kind_str, "{freeze_perm:?} permission").unwrap(),
-                    NewPermission::FreezeSensitive { freeze_perm, nonfreeze_perm, .. }  =>
-                        write!(kind_str, "{freeze_perm:?}/{nonfreeze_perm:?} permission for frozen/non-frozen parts").unwrap(),
-                }
-                write!(kind_str, " (pointee type {ty})").unwrap();
-                this.emit_diagnostic(NonHaltingDiagnostic::CreatedPointerTag(
-                    new_tag.inner(),
-                    Some(kind_str),
-                    loc.map(|(alloc_id, base_offset, orig_tag)| (alloc_id, alloc_range(base_offset, size), orig_tag)),
-                ));
-            }
-            drop(global); // don't hold that reference any longer than we have to
-
-            let Some((alloc_id, base_offset, orig_tag)) = loc else {
-                return interp_ok(())
-            };
-
-            let alloc_kind = this.get_alloc_info(alloc_id).kind;
-            match alloc_kind {
-                AllocKind::LiveData => {
-                    // This should have alloc_extra data, but `get_alloc_extra` can still fail
-                    // if converting this alloc_id from a global to a local one
-                    // uncovers a non-supported `extern static`.
-                    let extra = this.get_alloc_extra(alloc_id)?;    ///////////////////////////////////////////////////////////////////////////////////////////// Global to local alloc
-                    let mut stacked_borrows = extra
-                        .borrow_tracker_sb()
-                        .borrow_mut();
-                    // Note that we create a *second* `DiagnosticCxBuilder` below for the actual retag.
-                    // FIXME: can this be done cleaner?
-                    let dcx = DiagnosticCxBuilder::retag(
-                        &this.machine,
-                        retag_info,
-                        new_tag,
-                        orig_tag,
-                        alloc_range(base_offset, size),
-                    );
-                    let mut dcx = dcx.build(&mut stacked_borrows.history, base_offset);
-                    dcx.log_creation();
-                    if new_perm.protector().is_some() {
-                        dcx.log_protector();
-                    }
+        let new_perm = match kind {
+            crate::borrow_tracker::ReborrowKind::RefOrRaw(kind) =>
+                NewPermission::from_ref_ty(ptr_type, kind, this),
+            crate::borrow_tracker::ReborrowKind::Box(kind) =>
+                NewPermission::from_box_ty(ptr_type, kind, this),
+            crate::borrow_tracker::ReborrowKind::ProtectPlace =>
+                NewPermission::Uniform {
+                    perm: Permission::Unique,
+                    access: Some(AccessKind::Write),
+                    protector: Some(ProtectorKind::StrongProtector),
                 },
-                AllocKind::Function | AllocKind::VTable | AllocKind::TypeId | AllocKind::Dead => {
-                    // No stacked borrows on these allocations.
-                }
-            }
-            interp_ok(())
         };
 
-        if size == Size::ZERO {
-            trace!(
-                "reborrow of size 0: reference {:?} derived from {:?} (pointee {})",
-                new_tag,
-                place.ptr(),
-                place.layout.ty,
-            );
-            // Don't update any stacks for a zero-sized access; borrow stacks are per-byte and this
-            // touches no bytes so there is no stack to put this tag in.
-            // However, if the pointer for this operation points at a real allocation we still
-            // record where it was created so that we can issue a helpful diagnostic if there is an
-            // attempt to use it for a non-zero-sized access.
-            // Dangling slices are a common case here; it's valid to get their length but with raw
-            // pointer tagging for example all calls to get_unchecked on them are invalid.
-            if let Ok((alloc_id, base_offset, orig_tag)) = this.ptr_try_get_alloc_id(place.ptr(), 0)
-            {
-                log_creation(this, Some((alloc_id, base_offset, orig_tag)))?;
-                // Still give it the new provenance, it got retagged after all. If this was a
-                // wildcard pointer, this will fix the AllocId and make future accesses with this
-                // reference to other allocations UB, but that's fine: due to subobject provenance,
-                // *all* future accesses with this reference should be UB!
-                return interp_ok(Some(Provenance::Concrete { alloc_id, tag: new_tag }));
-            } else {
-                // This pointer doesn't come with an AllocId. :shrug:
-                log_creation(this, None)?;
-                // Provenance unchanged. Ideally we'd make this pointer UB to use like above,
-                // but there's no easy way to do that.
-                return interp_ok(place.ptr().provenance);
+        let global = this.machine.borrow_tracker.as_ref().unwrap().borrow();
+        let ty = place.layout.ty;
+        if global.tracked_pointer_tags.contains(&new_tag) {
+            let mut kind_str = String::new();
+            match new_perm {
+                NewPermission::Uniform { perm, .. } =>
+                    write!(kind_str, "{perm:?} permission").unwrap(),
+                NewPermission::FreezeSensitive { freeze_perm, .. }
+                    if ty.is_freeze(*this.tcx, this.typing_env()) =>
+                    write!(kind_str, "{freeze_perm:?} permission").unwrap(),
+                NewPermission::FreezeSensitive { freeze_perm, nonfreeze_perm, .. } =>
+                    write!(
+                        kind_str,
+                        "{freeze_perm:?}/{nonfreeze_perm:?} permission for frozen/non-frozen parts"
+                    )
+                    .unwrap(),
+            }
+            write!(kind_str, " (pointee type {ty})").unwrap();
+            this.emit_diagnostic(NonHaltingDiagnostic::CreatedPointerTag(
+                new_tag.inner(),
+                Some(kind_str),
+                loc.map(|(alloc_id, base_offset, orig_tag)| {
+                    (alloc_id, alloc_range(base_offset, size), orig_tag)
+                }),
+            ));
+        }
+        drop(global); // don't hold that reference any longer than we have to
+
+        let Some((alloc_id, base_offset, orig_tag)) = loc else { return interp_ok(()) };
+
+        let alloc_kind = this.get_alloc_info(alloc_id).kind;
+        match alloc_kind {
+            AllocKind::LiveData => {
+                // This should have alloc_extra data, but `get_alloc_extra` can still fail
+                // if converting this alloc_id from a global to a local one
+                // uncovers a non-supported `extern static`.
+                let extra = this.get_alloc_extra(alloc_id)?;
+                let mut stacked_borrows = extra.borrow_tracker_sb().borrow_mut();
+                // Note that we create a *second* `DiagnosticCxBuilder` below for the actual retag.
+                // FIXME: can this be done cleaner?
+                let dcx = DiagnosticCxBuilder::retag(
+                    &this.machine,
+                    retag_info,
+                    new_tag,
+                    orig_tag,
+                    alloc_range(base_offset, size),
+                );
+                let mut dcx = dcx.build(&mut stacked_borrows.history, base_offset);
+                dcx.log_creation();
+                if new_perm.protector().is_some() {
+                    dcx.log_protector();
+                }
+            }
+            AllocKind::Function | AllocKind::VTable | AllocKind::TypeId | AllocKind::Dead => {
+                // No stacked borrows on these allocations.
             }
         }
 
-        // The pointer *must* have a valid AllocId to continue, so we want to resolve this to
-        // a concrete ID even for wildcard pointers.
-        let (alloc_id, base_offset, orig_tag) = this.ptr_get_alloc_id(place.ptr(), 0)?;
-        log_creation(this, Some((alloc_id, base_offset, orig_tag)))?;
-
-        trace!(
-            "reborrow: reference {:?} derived from {:?} (pointee {}): {:?}, size {}",
-            new_tag,
+        crate::borrow_tracker::log_retag_event(
+            this,
+            alloc_id,
+            base_offset,
+            size,
             orig_tag,
-            place.layout.ty,
-            interpret::Pointer::new(alloc_id, base_offset),
-            size.bytes()
+            crate::borrow_tracker::LogTag::Real(new_tag),
+            protector,
+            retag_info,
+            ptr_type,
         );
 
-        if let Some(protect) = new_perm.protector() {
-            // See comment in `Stack::item_invalidated` for why we store the tag twice.
-            this.frame_mut()
-                .extra
-                .borrow_tracker
-                .as_mut()
-                .unwrap()
-                .protected_tags
-                .push((alloc_id, new_tag));
-            this.machine
-                .borrow_tracker
-                .as_mut()
-                .unwrap()
-                .get_mut()
-                .protected_tags
-                .insert(new_tag, protect);
+        if size == Size::ZERO {
+            return interp_ok(());
         }
 
-        if this.machine.borrow_tracker.as_mut().unwrap().get_mut().log_enabled {
-            // Use try variant — zero-sized/dangling pointers may have no alloc id
-            let old_tag = match orig_tag {
-                ProvenanceExtra::Concrete(tag) => Some(tag),
-                ProvenanceExtra::Wildcard => None,
-            };
-
-            // TwoPhase looks like SharedReadWrite in new_perm, so check cause first
-            let perm = if retag_info.is_box {
-                PointerType::Mut // Boxes are conceptually exclusive/mutable here
-            } else {
-                match retag_info.cause {
-                    RetagCause::TwoPhase => PointerType::TwoPhase,
-                    RetagCause::InPlaceFnPassing => PointerType::InPlaceFnPassing,
-                    _ => match ptr_type.kind() {
-                        ty::Ref(_, _, Mutability::Mut) => PointerType::Mut,
-                        ty::Ref(_, _, Mutability::Not) => PointerType::Shared,
-                        ty::RawPtr(_, Mutability::Mut) => PointerType::RawMut,
-                        ty::RawPtr(_, Mutability::Not) => PointerType::RawConst,
-                        _ => PointerType::RawMut,
-                    }
-                }
-            };
-
-            if perm == PointerType::RawConst {
-                println!("HEEEERRRREEEE");
-            }
-
-            // IMKind only meaningful for shared refs — FreezeSensitive is the tell
-            let im = match ptr_type.kind() {
-                ty::Ref(_, pointee_ty, Mutability::Not) =>
-                    if pointee_ty.is_freeze(*this.tcx, this.typing_env()) {
-                        IMKind::Normal
-                    } else {
-                        IMKind::IM
-                    },
-                _ => IMKind::Normal,
-            };
-
-            let protector = match retag_info.cause {
-                // 1. InPlaceFnPassing ALWAYS gets a strong protector, ignoring ptr_type.
-                RetagCause::InPlaceFnPassing => {
-                    let fn_id = this.frame().extra.borrow_tracker.as_ref().unwrap().fn_id;
-                    Protector::Strong(fn_id)
-                }
-                // 2. FnEntry only protects references and boxes.
-                RetagCause::FnEntry => {
-                    let fn_id = this.frame().extra.borrow_tracker.as_ref().unwrap().fn_id;
-                    match ptr_type.kind() {
-                        ty::Ref(_, pointee_ty, Mutability::Mut) =>
-                            if pointee_ty.is_unpin(*this.tcx, this.typing_env()) {
-                                Protector::Strong(fn_id)
-                            } else {
-                                Protector::None  // !Unpin gets no protector
-                            },
-                        ty::Ref(_, _, Mutability::Not) => Protector::Strong(fn_id),
-                        ty::Adt(adt, _) if adt.is_box() => Protector::Weak(fn_id),
-                        _ => Protector::None,
-                    }
-                }
-                _ => Protector::None,
-            };
-
-            this.machine.borrow_tracker.as_mut().unwrap().get_mut()
-                .event_log.push(BorrowEvent::Retag {
-                    perm,
-                    im,
-                    alloc_id,
-                    range: AllocRange { start: base_offset, size },
-                    old_tag,
-                    new_tag: Some(new_tag),
-                    protector,
-                });
+        if !matches!(alloc_kind, AllocKind::LiveData) {
+            return interp_ok(());
         }
 
         // Update the stacks, according to the new permission information we are given.
@@ -888,190 +786,12 @@ pub trait EvalContextPrivExt<'tcx, 'ecx>: crate::MiriInterpCxExt<'tcx> {
             }
         }
 
-        interp_ok(Some(Provenance::Concrete { alloc_id, tag: new_tag }))
-    }
-
-    fn sb_retag_place(
-        &mut self,
-        place: &MPlaceTy<'tcx>,
-        new_perm: NewPermission,
-        info: RetagInfo, // diagnostics info about this retag
-        ptr_type: Ty<'tcx>,
-    ) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
-        let this = self.eval_context_mut();
-        let size = this.size_and_align_of_val(place)?.map(|(size, _)| size);
-        // FIXME: If we cannot determine the size (because the unsized tail is an `extern type`),
-        // bail out -- we cannot reasonably figure out which memory range to reborrow.
-        // See https://github.com/rust-lang/unsafe-code-guidelines/issues/276.
-        let Some(size) = size else {
-            static DEDUP: AtomicBool = AtomicBool::new(false);
-            if !DEDUP.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                this.emit_diagnostic(NonHaltingDiagnostic::ExternTypeReborrow);
-            }
-            return interp_ok(place.clone());
-        };
-
-        // Compute new borrow.
-        let new_tag = this.machine.borrow_tracker.as_mut().unwrap().get_mut().new_ptr();
-
-        // Reborrow.
-        let new_prov = this.sb_reborrow(place, size, new_perm, new_tag, info, ptr_type)?;
-
-        // Adjust place.
-        // (If the closure gets called, that means the old provenance was `Some`, and hence the new
-        // one must also be `Some`.)
-        interp_ok(place.clone().map_provenance(|_| new_prov.unwrap()))
-    }
-
-    /// Retags an individual pointer, returning the retagged version.
-    /// `kind` indicates what kind of reference is being created.
-    fn sb_retag_reference(
-        &mut self,
-        val: &ImmTy<'tcx>,
-        new_perm: NewPermission,
-        info: RetagInfo, // diagnostics info about this retag
-    ) -> InterpResult<'tcx, ImmTy<'tcx>> {
-        let this = self.eval_context_mut();
-        let place = this.ref_to_mplace(val)?;
-        let new_place = this.sb_retag_place(&place, new_perm, info, val.layout.ty)?;
-        interp_ok(ImmTy::from_immediate(new_place.to_ref(this), val.layout))
+        interp_ok(())
     }
 }
 
 impl<'tcx> EvalContextExt<'tcx> for crate::MiriInterpCx<'tcx> {}
 pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
-    fn sb_retag_ptr_value(
-        &mut self,
-        kind: RetagKind,
-        val: &ImmTy<'tcx>,
-    ) -> InterpResult<'tcx, ImmTy<'tcx>> {
-        let this = self.eval_context_mut();
-        let new_perm = NewPermission::from_ref_ty(val.layout.ty, kind, this);
-        let cause = match kind {
-            RetagKind::TwoPhase => RetagCause::TwoPhase,
-            RetagKind::FnEntry => unreachable!(),
-            RetagKind::Raw | RetagKind::Default => RetagCause::Normal,
-        };
-        this.sb_retag_reference(val, new_perm, RetagInfo { cause, in_field: false, is_box: false})
-    }
-
-    fn sb_retag_place_contents(
-        &mut self,
-        kind: RetagKind,
-        place: &PlaceTy<'tcx>,
-    ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
-        let retag_cause = match kind {
-            RetagKind::TwoPhase => unreachable!(), // can only happen in `retag_ptr_value`
-            RetagKind::FnEntry => RetagCause::FnEntry,
-            RetagKind::Default | RetagKind::Raw => RetagCause::Normal,
-        };
-        let mut visitor = RetagVisitor { ecx: this, kind, retag_cause, in_field: false };
-        return visitor.visit_value(place);
-
-        // The actual visitor.
-        struct RetagVisitor<'ecx, 'tcx> {
-            ecx: &'ecx mut MiriInterpCx<'tcx>,
-            kind: RetagKind,
-            retag_cause: RetagCause,
-            in_field: bool,
-        }
-        impl<'ecx, 'tcx> RetagVisitor<'ecx, 'tcx> {
-            #[inline(always)] // yes this helps in our benchmarks
-            fn retag_ptr_inplace(
-                &mut self,
-                place: &PlaceTy<'tcx>,
-                new_perm: NewPermission,
-                is_box: bool,
-            ) -> InterpResult<'tcx> {
-                let val = self.ecx.read_immediate(&self.ecx.place_to_op(place)?)?;
-                let val = self.ecx.sb_retag_reference(
-                    &val,
-                    new_perm,
-                    RetagInfo { cause: self.retag_cause, in_field: self.in_field , is_box},
-                )?;
-                self.ecx.write_immediate(*val, place)?;
-                interp_ok(())
-            }
-        }
-        impl<'ecx, 'tcx> ValueVisitor<'tcx, MiriMachine<'tcx>> for RetagVisitor<'ecx, 'tcx> {
-            type V = PlaceTy<'tcx>;
-
-            #[inline(always)]
-            fn ecx(&self) -> &MiriInterpCx<'tcx> {
-                self.ecx
-            }
-
-            fn visit_box(&mut self, box_ty: Ty<'tcx>, place: &PlaceTy<'tcx>) -> InterpResult<'tcx> {
-                // Only boxes for the global allocator get any special treatment.
-                if box_ty.is_box_global(*self.ecx.tcx) {
-                    // Boxes get a weak protectors, since they may be deallocated.
-                    let new_perm = NewPermission::from_box_ty(place.layout.ty, self.kind, self.ecx);
-                    self.retag_ptr_inplace(place, new_perm, true)?;
-                }
-                interp_ok(())
-            }
-
-            fn visit_value(&mut self, place: &PlaceTy<'tcx>) -> InterpResult<'tcx> {
-                // If this place is smaller than a pointer, we know that it can't contain any
-                // pointers we need to retag, so we can stop recursion early.
-                // This optimization is crucial for ZSTs, because they can contain way more fields
-                // than we can ever visit.
-                if place.layout.is_sized() && place.layout.size < self.ecx.pointer_size() {
-                    return interp_ok(());
-                }
-
-                // Check the type of this value to see what to do with it (retag, or recurse).
-                match place.layout.ty.kind() {
-                    ty::Ref(..) | ty::RawPtr(..) => {
-                        if matches!(place.layout.ty.kind(), ty::Ref(..))
-                            || self.kind == RetagKind::Raw
-                        {
-                            let new_perm =
-                                NewPermission::from_ref_ty(place.layout.ty, self.kind, self.ecx);
-                            self.retag_ptr_inplace(place, new_perm, false)?;
-                        }
-                    }
-                    ty::Adt(adt, _) if adt.is_box() => {
-                        // Recurse for boxes, they require some tricky handling and will end up in `visit_box` above.
-                        // (Yes this means we technically also recursively retag the allocator itself
-                        // even if field retagging is not enabled. *shrug*)
-                        self.walk_value(place)?;
-                    }
-                    _ => {
-                        // Not a reference/pointer/box. Recurse.
-                        let in_field = mem::replace(&mut self.in_field, true); // remember and restore old value
-                        self.walk_value(place)?;
-                        self.in_field = in_field;
-                    }
-                }
-
-                interp_ok(())
-            }
-        }
-    }
-
-    /// Protect a place so that it cannot be used any more for the duration of the current function
-    /// call.
-    ///
-    /// This is used to ensure soundness of in-place function argument/return passing.
-    fn sb_protect_place(&mut self, place: &MPlaceTy<'tcx>) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
-        let this = self.eval_context_mut();
-
-        // Retag it. With protection! That is the entire point.
-        let new_perm = NewPermission::Uniform {
-            perm: Permission::Unique,
-            access: Some(AccessKind::Write),
-            protector: Some(ProtectorKind::StrongProtector),
-        };
-        this.sb_retag_place(
-            place,
-            new_perm,
-            RetagInfo { cause: RetagCause::InPlaceFnPassing, in_field: false, is_box: false},
-            place.layout.ty, // dummy val
-        )
-    }
-
     /// Mark the given tag as exposed. It was found on a pointer with the given AllocId.
     fn sb_expose_tag(&self, alloc_id: AllocId, tag: BorTag) -> InterpResult<'tcx> {
         let this = self.eval_context_ref();

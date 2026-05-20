@@ -124,6 +124,34 @@ pub struct NewPermission {
 }
 
 impl<'tcx> NewPermission {
+    pub(crate) fn from_ref_ty(
+        pointee: Ty<'tcx>,
+        ref_mutability: Option<Mutability>,
+        retag_kind: RetagKind,
+        cx: &crate::MiriInterpCx<'tcx>,
+    ) -> Option<Self> {
+        Self::new(pointee, ref_mutability, retag_kind, cx)
+    }
+
+    pub(crate) fn from_box_ty(
+        pointee: Ty<'tcx>,
+        retag_kind: RetagKind,
+        cx: &crate::MiriInterpCx<'tcx>,
+    ) -> Option<Self> {
+        Self::new(pointee, None, retag_kind, cx)
+    }
+
+    pub(crate) fn protected_place() -> Self {
+        NewPermission {
+            freeze_perm: Permission::new_reserved_frz(),
+            freeze_access: true,
+            nonfreeze_perm: Permission::new_reserved_frz(),
+            nonfreeze_access: true,
+            outside_perm: Permission::new_reserved_frz(),
+            protector: Some(ProtectorKind::StrongProtector),
+        }
+    }
+
     /// Determine NewPermission of the reference/Box from the type of the pointee.
     ///
     /// A `ref_mutability` of `None` indicates a `Box` type.
@@ -182,96 +210,85 @@ impl<'tcx> NewPermission {
 /// Policy on which permission to grant to each pointer should be left to
 /// the implementation of NewPermission.
 impl<'tcx> EvalContextPrivExt<'tcx> for crate::MiriInterpCx<'tcx> {}
-trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
+pub(crate) trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// Returns the provenance that should be used henceforth.
     fn tb_reborrow(
         &mut self,
         place: &MPlaceTy<'tcx>, // parent tag extracted from here
+        loc: Option<(AllocId, Size, ProvenanceExtra)>,
         ptr_size: Size,
-        new_perm: NewPermission,
+        kind: crate::borrow_tracker::ReborrowKind,
+        ptr_type: Ty<'tcx>,
         new_tag: BorTag,
-    ) -> InterpResult<'tcx, Option<Provenance>> {
+        protector: Option<crate::borrow_tracker::ProtectorKind>,
+        retag_info: crate::borrow_tracker::stacked_borrows::diagnostics::RetagInfo,
+    ) -> InterpResult<'tcx> {
         let this = self.eval_context_mut();
-        // Ensure we bail out if the pointer goes out-of-bounds (see miri#1050).
-        this.check_ptr_access(place.ptr(), ptr_size, CheckInAllocMsg::Dereferenceable)?;
-
-        // It is crucial that this gets called on all code paths, to ensure we track tag creation.
-        let log_creation = |this: &MiriInterpCx<'tcx>,
-                            loc: Option<(AllocId, Size, ProvenanceExtra)>| // alloc_id, base_offset, orig_tag
-         -> InterpResult<'tcx> {
-            let global = this.machine.borrow_tracker.as_ref().unwrap().borrow();
-            let ty = place.layout.ty;
-            if global.tracked_pointer_tags.contains(&new_tag) {
-                 let ty_is_freeze = ty.is_freeze(*this.tcx, this.typing_env());
-                 let kind_str =
-                     if ty_is_freeze {
-                         format!("initial state {} (pointee type {ty})", new_perm.freeze_perm)
-                     } else {
-                         format!("initial state {}/{} outside/inside UnsafeCell (pointee type {ty})", new_perm.freeze_perm, new_perm.nonfreeze_perm)
-                     };
-                this.emit_diagnostic(NonHaltingDiagnostic::CreatedPointerTag(
-                    new_tag.inner(),
-                    Some(kind_str),
-                    loc.map(|(alloc_id, base_offset, orig_tag)| (alloc_id, alloc_range(base_offset, ptr_size), orig_tag)),
-                ));
+        let new_perm = match kind {
+            crate::borrow_tracker::ReborrowKind::RefOrRaw(kind) =>
+                match ptr_type.kind() {
+                    ty::Ref(_, pointee, mutability) =>
+                        NewPermission::from_ref_ty(*pointee, Some(*mutability), kind, this),
+                    ty::RawPtr(_, _) => None,
+                    _ => bug!("unexpected type in tree borrows finish reborrow: {}", ptr_type),
+                },
+            crate::borrow_tracker::ReborrowKind::Box(kind) => {
+                let pointee = ptr_type.builtin_deref(true).unwrap();
+                NewPermission::from_box_ty(pointee, kind, this)
             }
-            drop(global); // don't hold that reference any longer than we have to
-            interp_ok(())
-        };
-
-        trace!("Reborrow of size {:?}", ptr_size);
-        // Unlike SB, we *do* a proper retag for size 0 if can identify the allocation.
-        // After all, the pointer may be lazily initialized outside this initial range.
-        let Ok((alloc_id, base_offset, parent_prov)) = this.ptr_try_get_alloc_id(place.ptr(), 0)
-        else {
-            assert_eq!(ptr_size, Size::ZERO); // we did the deref check above, size has to be 0 here
-            // This pointer doesn't come with an AllocId, so there's no
-            // memory to do retagging in.
-            let new_prov = place.ptr().provenance;
-            trace!("reborrow of size 0: reusing {:?} (pointee {})", place.ptr(), place.layout.ty,);
-            log_creation(this, None)?;
-            // Keep original provenance.
-            return interp_ok(new_prov);
-        };
-        let new_prov = Provenance::Concrete { alloc_id, tag: new_tag };
-
-        log_creation(this, Some((alloc_id, base_offset, parent_prov)))?;
-
-        trace!(
-            "reborrow: reference {:?} derived from {:?} (pointee {}): {:?}, size {}",
-            new_tag,
-            parent_prov,
-            place.layout.ty,
-            interpret::Pointer::new(alloc_id, base_offset),
-            ptr_size.bytes()
-        );
-
-        if let Some(protect) = new_perm.protector {
-            // We register the protection in two different places.
-            // This makes creating a protector slower, but checking whether a tag
-            // is protected faster.
-            this.frame_mut()
-                .extra
-                .borrow_tracker
-                .as_mut()
-                .unwrap()
-                .protected_tags
-                .push((alloc_id, new_tag));
-            this.machine
-                .borrow_tracker
-                .as_mut()
-                .expect("We should have borrow tracking data")
-                .get_mut()
-                .protected_tags
-                .insert(new_tag, protect);
+            crate::borrow_tracker::ReborrowKind::ProtectPlace =>
+                Some(NewPermission::protected_place()),
         }
+        .expect("tree borrows finish_reborrow called without a permission");
+
+        let global = this.machine.borrow_tracker.as_ref().unwrap().borrow();
+        let ty = place.layout.ty;
+        if global.tracked_pointer_tags.contains(&new_tag) {
+            let ty_is_freeze = ty.is_freeze(*this.tcx, this.typing_env());
+            let kind_str = if ty_is_freeze {
+                format!("initial state {} (pointee type {ty})", new_perm.freeze_perm)
+            } else {
+                format!(
+                    "initial state {}/{} outside/inside UnsafeCell (pointee type {ty})",
+                    new_perm.freeze_perm, new_perm.nonfreeze_perm
+                )
+            };
+            this.emit_diagnostic(NonHaltingDiagnostic::CreatedPointerTag(
+                new_tag.inner(),
+                Some(kind_str),
+                loc.map(|(alloc_id, base_offset, orig_tag)| {
+                    (alloc_id, alloc_range(base_offset, ptr_size), orig_tag)
+                }),
+            ));
+        }
+        drop(global);
+
+        let Some((alloc_id, base_offset, parent_prov)) = loc else {
+            return interp_ok(());
+        };
+        let resolved_parent_prov = this
+            .machine
+            .borrow_tracker
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .resolve_provenance_extra(parent_prov);
 
         let alloc_kind = this.get_alloc_info(alloc_id).kind;
+        crate::borrow_tracker::log_retag_event(
+            this,
+            alloc_id,
+            base_offset,
+            ptr_size,
+            parent_prov,
+            crate::borrow_tracker::LogTag::Real(new_tag),
+            protector,
+            retag_info,
+            ptr_type,
+        );
+
         if !matches!(alloc_kind, AllocKind::LiveData) {
-            assert_eq!(ptr_size, Size::ZERO); // we did the deref check above, size has to be 0 here
-            // There's not actually any bytes here where accesses could even be tracked.
-            // Just produce the new provenance, nothing else to do.
-            return interp_ok(Some(new_prov));
+            return interp_ok(());
         }
 
         let protected = new_perm.protector.is_some();
@@ -336,7 +353,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 };
 
                 tree_borrows.perform_access(
-                    parent_prov,
+                    resolved_parent_prov,
                     range_in_alloc,
                     AccessKind::Read,
                     diagnostics::AccessCause::Reborrow,
@@ -362,7 +379,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // Record the parent-child pair in the tree.
         tree_borrows.new_child(
             base_offset,
-            parent_prov,
+            resolved_parent_prov,
             new_tag,
             inside_perms,
             new_perm.outside_perm,
@@ -371,190 +388,12 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         )?;
         drop(tree_borrows);
 
-        interp_ok(Some(new_prov))
-    }
-
-    fn tb_retag_place(
-        &mut self,
-        place: &MPlaceTy<'tcx>,
-        new_perm: NewPermission,
-    ) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
-        let this = self.eval_context_mut();
-
-        // Determine the size of the reborrow.
-        // For most types this is the entire size of the place, however
-        // - when `extern type` is involved we use the size of the known prefix,
-        // - if the pointer is not reborrowed (raw pointer) then we override the size
-        //   to do a zero-length reborrow.
-        let reborrow_size =
-            this.size_and_align_of_val(place)?.map(|(size, _)| size).unwrap_or(place.layout.size);
-        trace!("Creating new permission: {:?} with size {:?}", new_perm, reborrow_size);
-
-        // This new tag is not guaranteed to actually be used.
-        //
-        // If you run out of tags, consider the following optimization: adjust `tb_reborrow`
-        // so that rather than taking as input a fresh tag and deciding whether it uses this
-        // one or the parent it instead just returns whether a new tag should be created.
-        // This will avoid creating tags than end up never being used.
-        let new_tag = this.machine.borrow_tracker.as_mut().unwrap().get_mut().new_ptr();
-
-        // Compute the actual reborrow.
-        let new_prov = this.tb_reborrow(place, reborrow_size, new_perm, new_tag)?;
-
-        // Adjust place.
-        // (If the closure gets called, that means the old provenance was `Some`, and hence the new
-        // one must also be `Some`.)
-        interp_ok(place.clone().map_provenance(|_| new_prov.unwrap()))
-    }
-
-    /// Retags an individual pointer, returning the retagged version.
-    fn tb_retag_reference(
-        &mut self,
-        val: &ImmTy<'tcx>,
-        new_perm: NewPermission,
-    ) -> InterpResult<'tcx, ImmTy<'tcx>> {
-        let this = self.eval_context_mut();
-        let place = this.ref_to_mplace(val)?;
-        let new_place = this.tb_retag_place(&place, new_perm)?;
-        interp_ok(ImmTy::from_immediate(new_place.to_ref(this), val.layout))
+        interp_ok(())
     }
 }
 
 impl<'tcx> EvalContextExt<'tcx> for crate::MiriInterpCx<'tcx> {}
 pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
-    /// Retag a pointer. References are passed to `from_ref_ty` and
-    /// raw pointers are never reborrowed.
-    fn tb_retag_ptr_value(
-        &mut self,
-        kind: RetagKind,
-        val: &ImmTy<'tcx>,
-    ) -> InterpResult<'tcx, ImmTy<'tcx>> {
-        let this = self.eval_context_mut();
-        let new_perm = match val.layout.ty.kind() {
-            &ty::Ref(_, pointee, mutability) =>
-                NewPermission::new(pointee, Some(mutability), kind, this),
-            _ => None,
-        };
-        if let Some(new_perm) = new_perm {
-            this.tb_retag_reference(val, new_perm)
-        } else {
-            interp_ok(val.clone())
-        }
-    }
-
-    /// Retag all pointers that are stored in this place.
-    fn tb_retag_place_contents(
-        &mut self,
-        kind: RetagKind,
-        place: &PlaceTy<'tcx>,
-    ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
-        let mut visitor = RetagVisitor { ecx: this, kind };
-        return visitor.visit_value(place);
-
-        // The actual visitor.
-        struct RetagVisitor<'ecx, 'tcx> {
-            ecx: &'ecx mut MiriInterpCx<'tcx>,
-            kind: RetagKind,
-        }
-        impl<'ecx, 'tcx> RetagVisitor<'ecx, 'tcx> {
-            #[inline(always)] // yes this helps in our benchmarks
-            fn retag_ptr_inplace(
-                &mut self,
-                place: &PlaceTy<'tcx>,
-                new_perm: Option<NewPermission>,
-            ) -> InterpResult<'tcx> {
-                if let Some(new_perm) = new_perm {
-                    let val = self.ecx.read_immediate(&self.ecx.place_to_op(place)?)?;
-                    let val = self.ecx.tb_retag_reference(&val, new_perm)?;
-                    self.ecx.write_immediate(*val, place)?;
-                }
-                interp_ok(())
-            }
-        }
-        impl<'ecx, 'tcx> ValueVisitor<'tcx, MiriMachine<'tcx>> for RetagVisitor<'ecx, 'tcx> {
-            type V = PlaceTy<'tcx>;
-
-            #[inline(always)]
-            fn ecx(&self) -> &MiriInterpCx<'tcx> {
-                self.ecx
-            }
-
-            /// Regardless of how `Unique` is handled, Boxes are always reborrowed.
-            /// When `Unique` is also reborrowed, then it behaves exactly like `Box`
-            /// except for the fact that `Box` has a non-zero-sized reborrow.
-            fn visit_box(&mut self, box_ty: Ty<'tcx>, place: &PlaceTy<'tcx>) -> InterpResult<'tcx> {
-                // Only boxes for the global allocator get any special treatment.
-                if box_ty.is_box_global(*self.ecx.tcx) {
-                    let pointee = place.layout.ty.builtin_deref(true).unwrap();
-                    let new_perm =
-                        NewPermission::new(pointee, /* not a ref */ None, self.kind, self.ecx);
-                    self.retag_ptr_inplace(place, new_perm)?;
-                }
-                interp_ok(())
-            }
-
-            fn visit_value(&mut self, place: &PlaceTy<'tcx>) -> InterpResult<'tcx> {
-                // If this place is smaller than a pointer, we know that it can't contain any
-                // pointers we need to retag, so we can stop recursion early.
-                // This optimization is crucial for ZSTs, because they can contain way more fields
-                // than we can ever visit.
-                if place.layout.is_sized() && place.layout.size < self.ecx.pointer_size() {
-                    return interp_ok(());
-                }
-
-                // Check the type of this value to see what to do with it (retag, or recurse).
-                match place.layout.ty.kind() {
-                    &ty::Ref(_, pointee, mutability) => {
-                        let new_perm =
-                            NewPermission::new(pointee, Some(mutability), self.kind, self.ecx);
-                        self.retag_ptr_inplace(place, new_perm)?;
-                    }
-                    ty::RawPtr(_, _) => {
-                        // We definitely do *not* want to recurse into raw pointers -- wide raw
-                        // pointers have fields, and for dyn Trait pointees those can have reference
-                        // type!
-                        // We also do not want to reborrow them.
-                    }
-                    ty::Adt(adt, _) if adt.is_box() => {
-                        // Recurse for boxes, they require some tricky handling and will end up in `visit_box` above.
-                        // (Yes this means we technically also recursively retag the allocator itself
-                        // even if field retagging is not enabled. *shrug*)
-                        self.walk_value(place)?;
-                    }
-                    _ => {
-                        // Not a reference/pointer/box. Recurse.
-                        self.walk_value(place)?;
-                    }
-                }
-                interp_ok(())
-            }
-        }
-    }
-
-    /// Protect a place so that it cannot be used any more for the duration of the current function
-    /// call.
-    ///
-    /// This is used to ensure soundness of in-place function argument/return passing.
-    fn tb_protect_place(&mut self, place: &MPlaceTy<'tcx>) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
-        let this = self.eval_context_mut();
-
-        // Retag it. With protection! That is the entire point.
-        let new_perm = NewPermission {
-            // Note: If we are creating a protected Reserved, which can
-            // never be ReservedIM, the value of the `ty_is_freeze`
-            // argument doesn't matter
-            // (`ty_is_freeze || true` in `new_reserved` will always be `true`).
-            freeze_perm: Permission::new_reserved_frz(),
-            freeze_access: true,
-            nonfreeze_perm: Permission::new_reserved_frz(),
-            nonfreeze_access: true,
-            outside_perm: Permission::new_reserved_frz(),
-            protector: Some(ProtectorKind::StrongProtector),
-        };
-        this.tb_retag_place(place, new_perm)
-    }
-
     /// Mark the given tag as exposed. It was found on a pointer with the given AllocId.
     fn tb_expose_tag(&self, alloc_id: AllocId, tag: BorTag) -> InterpResult<'tcx> {
         let this = self.eval_context_ref();
@@ -571,10 +410,10 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 let alloc_extra = this.get_alloc_extra(alloc_id)?;
                 trace!("Tree Borrows tag {tag:?} exposed in {alloc_id:?}");
 
-                let global = this.machine.borrow_tracker.as_ref().unwrap();
-                let protected_tags = &global.borrow().protected_tags;
-                let protected = protected_tags.contains_key(&tag);
-                alloc_extra.borrow_tracker_tb().borrow_mut().expose_tag(tag, protected);
+                let global = this.machine.borrow_tracker.as_ref().unwrap().borrow();
+                let resolved_tag = global.resolve_tag(tag);
+                let protected = global.protected_tags.contains_key(&resolved_tag);
+                alloc_extra.borrow_tracker_tb().borrow_mut().expose_tag(resolved_tag, protected);
             }
             AllocKind::Function | AllocKind::VTable | AllocKind::TypeId | AllocKind::Dead => {
                 // No tree borrows on these allocations.
