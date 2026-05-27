@@ -513,6 +513,8 @@ fn main() {
                 Some(BorrowTrackerMethod::TreeBorrows(TreeBorrowsParams {
                     precise_interior_mut: true,
                 }));
+        } else if arg == "-Zmiri-borrow-harness" {
+            miri_config.borrow_tracker = Some(BorrowTrackerMethod::BorrowHarness);
         } else if arg == "-Zmiri-tree-borrows-no-precise-interior-mut" {
             match &mut miri_config.borrow_tracker {
                 Some(BorrowTrackerMethod::TreeBorrows(params)) => {

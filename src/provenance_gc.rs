@@ -196,10 +196,17 @@ impl LiveAllocs<'_, '_> {
 fn remove_unreachable_tags<'tcx>(ecx: &mut MiriInterpCx<'tcx>, tags: FxHashSet<BorTag>) {
     // Avoid iterating all allocations if there's no borrow tracker anyway.
     if let Some(bt) = &ecx.machine.borrow_tracker {
-        bt.borrow_mut().remove_unreachable_tags(&tags);
+        let mut closed_tags = tags;
+        {
+            let bt_ref = bt.borrow();
+            for &tag in closed_tags.clone().iter() {
+                closed_tags.insert(bt_ref.resolve_tag(tag));
+            }
+        }
+        bt.borrow_mut().remove_unreachable_tags(&closed_tags);
         ecx.memory.alloc_map().iter(|it| {
             for (_id, (_kind, alloc)) in it {
-                alloc.extra.borrow_tracker.as_ref().unwrap().remove_unreachable_tags(&tags);
+                alloc.extra.borrow_tracker.as_ref().unwrap().remove_unreachable_tags(&closed_tags);
             }
         });
     }

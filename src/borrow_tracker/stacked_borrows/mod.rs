@@ -677,6 +677,7 @@ pub trait EvalContextPrivExt<'tcx, 'ecx>: crate::MiriInterpCxExt<'tcx> {
 
         crate::borrow_tracker::log_retag_event(
             this,
+            place,
             alloc_id,
             base_offset,
             size,
@@ -685,7 +686,7 @@ pub trait EvalContextPrivExt<'tcx, 'ecx>: crate::MiriInterpCxExt<'tcx> {
             protector,
             retag_info,
             ptr_type,
-        );
+        )?;
 
         if size == Size::ZERO {
             return interp_ok(());

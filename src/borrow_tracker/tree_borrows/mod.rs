@@ -94,6 +94,7 @@ impl<'tcx> Tree {
         global: &GlobalState,
         tag: BorTag,
         alloc_id: AllocId, // diagnostics
+        _function_id: u64,
     ) -> InterpResult<'tcx> {
         let span = machine.current_user_relevant_span();
         self.perform_protector_end_access(tag, global, alloc_id, span)?;
@@ -277,6 +278,7 @@ pub(crate) trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         let alloc_kind = this.get_alloc_info(alloc_id).kind;
         crate::borrow_tracker::log_retag_event(
             this,
+            place,
             alloc_id,
             base_offset,
             ptr_size,
@@ -285,7 +287,7 @@ pub(crate) trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             protector,
             retag_info,
             ptr_type,
-        );
+        )?;
 
         if !matches!(alloc_kind, AllocKind::LiveData) {
             return interp_ok(());
