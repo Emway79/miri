@@ -520,9 +520,10 @@ fn main() {
                 Some(BorrowTrackerMethod::TreeBorrows(params)) => {
                     params.precise_interior_mut = false;
                 }
+                Some(BorrowTrackerMethod::BorrowHarness) => {}
                 _ =>
                     fatal_error!(
-                        "`-Zmiri-tree-borrows` is required before `-Zmiri-tree-borrows-no-precise-interior-mut`"
+                        "`-Zmiri-tree-borrows` or `-Zmiri-borrow-harness` is required before `-Zmiri-tree-borrows-no-precise-interior-mut`"
                     ),
             };
         } else if arg == "-Zmiri-mutability-tracker" {

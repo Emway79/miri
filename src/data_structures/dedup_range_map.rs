@@ -222,15 +222,55 @@ impl<T> DedupRangeMap<T> {
         slice.iter_mut().map(|elem| (elem.range.clone(), &mut elem.data))
     }
 
+    /// Provides mutable iteration over everything in the given range, splitting edges but doing no
+    /// equality-based coalescing. This is useful for values where equality is much more expensive
+    /// than the actual update being applied.
+    pub fn iter_mut_no_merge(
+        &mut self,
+        offset: Size,
+        len: Size,
+    ) -> impl Iterator<Item = (ops::Range<u64>, &mut T)>
+    where
+        T: Clone,
+    {
+        let offset = offset.bytes();
+        let len = len.bytes();
+        let slice: &mut [Elem<T>] = if len == 0 {
+            &mut []
+        } else {
+            let mut first_idx = self.find_offset(offset);
+            if self.split_index(first_idx, offset) {
+                first_idx += 1;
+            }
+            let end_offset = offset + len;
+            assert!(
+                end_offset <= self.size().bytes(),
+                "iterating beyond the bounds of this RangeMap"
+            );
+            let end_idx = self.find_offset(end_offset - 1);
+            self.split_index(end_idx, end_offset);
+            &mut self.v[first_idx..=end_idx]
+        };
+        slice.iter_mut().map(|elem| (elem.range.clone(), &mut elem.data))
+    }
+
     /// Remove all adjacent duplicates
     pub fn merge_adjacent_thorough(&mut self)
     where
         T: PartialEq,
     {
+        self.merge_adjacent_thorough_by(|left, right| left == right);
+    }
+
+    /// Remove adjacent duplicates according to a caller-supplied equivalence predicate.
+    pub fn merge_adjacent_thorough_by<F>(&mut self, mut same_value: F)
+    where
+        F: FnMut(&T, &T) -> bool,
+    {
         let clean = Vec::with_capacity(self.v.len());
         for elem in std::mem::replace(&mut self.v, clean) {
             if let Some(prev) = self.v.last_mut() {
-                if prev.data == elem.data {
+                if same_value(&prev.data, &elem.data) {
                     assert_eq!(prev.range.end, elem.range.start);
                     prev.range.end = elem.range.end;
                     continue;

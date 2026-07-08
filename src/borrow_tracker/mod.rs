@@ -4,6 +4,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::num::NonZero;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::{fmt, mem};
 
 use rustc_abi::Size;
@@ -64,6 +65,130 @@ pub enum BorrowEvent {
         alloc_id: AllocId,
         tag: LogTag,
     },
+}
+
+#[derive(Copy, Clone, Debug)]
+enum BorrowEventCounterKind {
+    Access,
+    Retag,
+    Alloc,
+    Dealloc,
+    FnEnd,
+    Expose,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct BorrowEventCounts {
+    access: u64,
+    retag: u64,
+    alloc: u64,
+    dealloc: u64,
+    fn_end: u64,
+    expose: u64,
+    total: u64,
+}
+
+impl BorrowEventCounts {
+    fn record(&mut self, kind: BorrowEventCounterKind) {
+        self.total += 1;
+        match kind {
+            BorrowEventCounterKind::Access => self.access += 1,
+            BorrowEventCounterKind::Retag => self.retag += 1,
+            BorrowEventCounterKind::Alloc => self.alloc += 1,
+            BorrowEventCounterKind::Dealloc => self.dealloc += 1,
+            BorrowEventCounterKind::FnEnd => self.fn_end += 1,
+            BorrowEventCounterKind::Expose => self.expose += 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BorrowEventProgress {
+    counts: BorrowEventCounts,
+    start: Instant,
+    last_log: Instant,
+    last_total: u64,
+    interval: Duration,
+}
+
+impl BorrowEventProgress {
+    const CHECK_MASK: u64 = 4095;
+
+    fn from_env() -> Option<Self> {
+        std::env::var_os("MIRI_BORROW_EVENT_PROGRESS")?;
+        let interval_secs = std::env::var("MIRI_BORROW_EVENT_PROGRESS_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(60);
+        let now = Instant::now();
+        Some(Self {
+            counts: BorrowEventCounts::default(),
+            start: now,
+            last_log: now,
+            last_total: 0,
+            interval: Duration::from_secs(interval_secs),
+        })
+    }
+
+    fn record(&mut self, kind: BorrowEventCounterKind, method: BorrowTrackerMethod) {
+        self.counts.record(kind);
+        if self.counts.total & Self::CHECK_MASK == 0 {
+            self.maybe_log(method);
+        }
+    }
+
+    fn maybe_log(&mut self, method: BorrowTrackerMethod) {
+        let now = Instant::now();
+        if now.duration_since(self.last_log) >= self.interval {
+            self.log(method, now, false);
+        }
+    }
+
+    fn log_final(&mut self, method: BorrowTrackerMethod) {
+        if self.counts.total != self.last_total {
+            self.log(method, Instant::now(), true);
+        }
+    }
+
+    fn log(&mut self, method: BorrowTrackerMethod, now: Instant, final_line: bool) {
+        let elapsed = now.duration_since(self.start).as_secs_f64();
+        let window = now.duration_since(self.last_log).as_secs_f64();
+        let window_total = self.counts.total.saturating_sub(self.last_total);
+        let total_rate = rate(self.counts.total, elapsed);
+        let window_rate = rate(window_total, window);
+        eprintln!(
+            "[borrow-event-progress] final={} method={} elapsed_sec={:.3} total={} access={} retag={} alloc={} dealloc={} fnend={} expose={} total_rate={:.3} window_rate={:.3}",
+            final_line,
+            borrow_tracker_method_progress_name(method),
+            elapsed,
+            self.counts.total,
+            self.counts.access,
+            self.counts.retag,
+            self.counts.alloc,
+            self.counts.dealloc,
+            self.counts.fn_end,
+            self.counts.expose,
+            total_rate,
+            window_rate,
+        );
+        self.last_log = now;
+        self.last_total = self.counts.total;
+    }
+}
+
+fn rate(count: u64, seconds: f64) -> f64 {
+    if seconds > 0.0 { count as f64 / seconds } else { 0.0 }
+}
+
+fn borrow_tracker_method_progress_name(method: BorrowTrackerMethod) -> &'static str {
+    match method {
+        BorrowTrackerMethod::StackedBorrows => "native-stacked",
+        BorrowTrackerMethod::TreeBorrows(_) => "native-tree",
+        BorrowTrackerMethod::BorrowHarness => "generated",
+        BorrowTrackerMethod::MutabilityTracker => "mutability",
+        BorrowTrackerMethod::DisableMutToConst => "disable-mut-to-const",
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -361,7 +486,8 @@ impl Logger {
 
         let mut fmt = TlaFormatter::new(&self.event_log);
         let mut events_tla = Vec::new();
-        let mut alloc_by_tag: FxHashMap<LogTag, (AllocId, Size, BorrowAllocKind)> = FxHashMap::default();
+        let mut alloc_by_tag: FxHashMap<LogTag, (AllocId, Size, BorrowAllocKind)> =
+            FxHashMap::default();
         let mut emitted_allocs: FxHashSet<LogTag> = FxHashSet::default();
 
         for event in &self.event_log {
@@ -476,7 +602,7 @@ impl Logger {
                         Protector::Weak(f) => format!("Weak({})", fmt.get_fn(*f)),
                         Protector::None => "NONE".to_string(),
                     };
-                    format!("Op_RetagKinds({p}, {t_old}, {locs}, {t_new}, {ims}, {prot}, {a})")
+                    format!("Op_Retag({p}, {t_old}, {locs}, {t_new}, {ims}, {prot}, {a})")
                 }
                 BorrowEvent::FnEnd { fn_id } => {
                     let f = fmt.get_fn(*fn_id);
@@ -614,8 +740,14 @@ pub struct GlobalStateInner {
     /// Redirects MIR-visible tags that do not exist in the active model back to
     /// the semantic tag the model should use.
     tag_redirects: FxHashMap<BorTag, BorTag>,
+    /// Reverse index for `tag_redirects`, used to remove redirects pointing at
+    /// tags that leave the active harness state.
+    tag_redirect_sources: FxHashMap<BorTag, FxHashSet<BorTag>>,
     /// Allocation ownership metadata for the harness-based tracker.
     harness_tag_alloc: FxHashMap<BorTag, AllocId>,
+    /// Reverse index for `harness_tag_alloc`, so deallocation does not scan all
+    /// tags ever seen by the harness.
+    harness_alloc_tags: FxHashMap<AllocId, FxHashSet<BorTag>>,
     /// All currently protected tags.
     /// We add tags to this when they are created with a protector in `reborrow`, and
     /// we remove tags from this when the call which is protecting them returns, in
@@ -629,6 +761,8 @@ pub struct GlobalStateInner {
     pub event_log: Logger,
     /// flag for enabling logging
     pub log_enabled: bool,
+    /// Optional low-overhead progress counters for long borrow-model benchmarks.
+    event_progress: Option<BorrowEventProgress>,
 }
 
 impl VisitProvenance for GlobalStateInner {
@@ -673,12 +807,22 @@ impl GlobalStateInner {
             next_ptr_tag: BorTag::one(),
             root_ptr_tags: FxHashMap::default(),
             tag_redirects: FxHashMap::default(),
+            tag_redirect_sources: FxHashMap::default(),
             harness_tag_alloc: FxHashMap::default(),
+            harness_alloc_tags: FxHashMap::default(),
             protected_tags: FxHashMap::default(),
             tracked_pointer_tags,
             event_log: Logger::new(),
             log_enabled: false,
+            event_progress: BorrowEventProgress::from_env(),
             next_fn_id: 1,
+        }
+    }
+
+    fn record_borrow_event(&mut self, kind: BorrowEventCounterKind) {
+        let method = self.borrow_tracker_method;
+        if let Some(progress) = &mut self.event_progress {
+            progress.record(kind, method);
         }
     }
 
@@ -711,7 +855,21 @@ impl GlobalStateInner {
     }
 
     pub fn harness_record_tag_alloc(&mut self, tag: BorTag, alloc_id: AllocId) {
-        self.harness_tag_alloc.insert(tag, alloc_id);
+        if let Some(old_alloc_id) = self.harness_tag_alloc.insert(tag, alloc_id)
+            && old_alloc_id != alloc_id
+        {
+            let remove_old_entry =
+                if let Some(tags) = self.harness_alloc_tags.get_mut(&old_alloc_id) {
+                    tags.remove(&tag);
+                    tags.is_empty()
+                } else {
+                    false
+                };
+            if remove_old_entry {
+                self.harness_alloc_tags.remove(&old_alloc_id);
+            }
+        }
+        self.harness_alloc_tags.entry(alloc_id).or_default().insert(tag);
     }
 
     pub fn harness_tags_snapshot(&self) -> FxHashSet<BorTag> {
@@ -719,18 +877,63 @@ impl GlobalStateInner {
     }
 
     pub fn harness_set_tag_canon(&mut self, tag: BorTag, target: BorTag) {
-        self.tag_redirects.insert(tag, target);
+        if let Some(old_target) = self.tag_redirects.insert(tag, target)
+            && old_target != target
+        {
+            self.harness_remove_tag_redirect_source(tag, old_target);
+        }
+        self.tag_redirect_sources.entry(target).or_default().insert(tag);
     }
 
     pub fn harness_remove_tag_canon(&mut self, tag: BorTag) {
-        self.tag_redirects.remove(&tag);
+        if let Some(target) = self.tag_redirects.remove(&tag) {
+            self.harness_remove_tag_redirect_source(tag, target);
+        }
     }
 
     pub fn harness_replace_tag_canon(&mut self, map: FxHashMap<BorTag, BorTag>) {
         self.tag_redirects = map;
+        self.harness_rebuild_tag_redirect_sources();
     }
 
-    pub fn harness_tag_canon_snapshot(&self) -> crate::borrow_tracker::harness::CanonicalTagView<'_> {
+    fn harness_remove_tag_redirect_source(&mut self, tag: BorTag, target: BorTag) {
+        let remove_target_entry = if let Some(sources) = self.tag_redirect_sources.get_mut(&target)
+        {
+            sources.remove(&tag);
+            sources.is_empty()
+        } else {
+            false
+        };
+        if remove_target_entry {
+            self.tag_redirect_sources.remove(&target);
+        }
+    }
+
+    fn harness_rebuild_tag_redirect_sources(&mut self) {
+        self.tag_redirect_sources.clear();
+        for (&tag, &target) in &self.tag_redirects {
+            self.tag_redirect_sources.entry(target).or_default().insert(tag);
+        }
+    }
+
+    fn harness_remove_tag_alloc_index(&mut self, tag: BorTag) {
+        if let Some(alloc_id) = self.harness_tag_alloc.remove(&tag) {
+            let remove_alloc_entry = if let Some(tags) = self.harness_alloc_tags.get_mut(&alloc_id)
+            {
+                tags.remove(&tag);
+                tags.is_empty()
+            } else {
+                false
+            };
+            if remove_alloc_entry {
+                self.harness_alloc_tags.remove(&alloc_id);
+            }
+        }
+    }
+
+    pub fn harness_tag_canon_snapshot(
+        &self,
+    ) -> crate::borrow_tracker::harness::CanonicalTagView<'_> {
         crate::borrow_tracker::harness::CanonicalTagView::new(&self.tag_redirects)
     }
 
@@ -739,11 +942,27 @@ impl GlobalStateInner {
     }
 
     pub fn harness_remove_allocation_tags(&mut self, alloc_id: AllocId) {
-        self.harness_tag_alloc.retain(|_, alloc| *alloc != alloc_id);
-        self.tag_redirects.retain(|tag, target| {
-            self.harness_tag_alloc.get(tag).copied() != Some(alloc_id)
-                && self.harness_tag_alloc.get(target).copied() != Some(alloc_id)
-        });
+        let Some(removed_tags) = self.harness_alloc_tags.remove(&alloc_id) else {
+            return;
+        };
+        if removed_tags.is_empty() {
+            return;
+        }
+
+        for &tag in &removed_tags {
+            self.harness_tag_alloc.remove(&tag);
+            self.harness_remove_tag_canon(tag);
+        }
+
+        let mut redirect_sources_to_remove = FxHashSet::default();
+        for &target in &removed_tags {
+            if let Some(sources) = self.tag_redirect_sources.remove(&target) {
+                redirect_sources_to_remove.extend(sources);
+            }
+        }
+        for source in redirect_sources_to_remove {
+            self.tag_redirects.remove(&source);
+        }
     }
 
     /// generates a new function call id and adds it to the callstack.
@@ -795,13 +1014,37 @@ impl GlobalStateInner {
     }
 
     pub fn remove_unreachable_tags(&mut self, live_tags: &FxHashSet<BorTag>) {
-        self.tag_redirects
-            .retain(|tag, target| live_tags.contains(tag) || live_tags.contains(target));
-        self.harness_tag_alloc.retain(|tag, _| live_tags.contains(tag));
+        let mut live_redirect_targets = FxHashSet::default();
+        self.tag_redirects.retain(|tag, target| {
+            let keep = live_tags.contains(tag);
+            if keep {
+                live_redirect_targets.insert(*target);
+            }
+            keep
+        });
+        self.harness_rebuild_tag_redirect_sources();
+        let dead_harness_tags = self
+            .harness_tag_alloc
+            .keys()
+            .copied()
+            .filter(|tag| !live_tags.contains(tag) && !live_redirect_targets.contains(tag))
+            .collect::<Vec<_>>();
+        for tag in dead_harness_tags {
+            self.harness_remove_tag_alloc_index(tag);
+        }
     }
 
     pub fn borrow_tracker_method(&self) -> BorrowTrackerMethod {
         self.borrow_tracker_method
+    }
+}
+
+impl Drop for GlobalStateInner {
+    fn drop(&mut self) {
+        let method = self.borrow_tracker_method;
+        if let Some(progress) = &mut self.event_progress {
+            progress.log_final(method);
+        }
     }
 }
 
@@ -848,6 +1091,7 @@ impl GlobalStateInner {
         machine: &MiriMachine<'_>,
     ) -> AllocState {
         let _trace = enter_trace_span!(borrow_tracker::new_allocation, ?id, ?alloc_size, ?kind);
+        self.record_borrow_event(BorrowEventCounterKind::Alloc);
 
         // Borrow event logging
         if self.log_enabled {
@@ -986,18 +1230,12 @@ pub(crate) fn retag_im_ranges<'tcx>(
         return interp_ok(ranges);
     }
 
-    let precise_interior_mut = match cx
-        .machine
-        .borrow_tracker
-        .as_ref()
-        .unwrap()
-        .borrow()
-        .borrow_tracker_method
-    {
-        BorrowTrackerMethod::TreeBorrows(params) => params.precise_interior_mut,
-        BorrowTrackerMethod::BorrowHarness => borrow_harness_precise_interior_mut(),
-        _ => false,
-    };
+    let precise_interior_mut =
+        match cx.machine.borrow_tracker.as_ref().unwrap().borrow().borrow_tracker_method {
+            BorrowTrackerMethod::TreeBorrows(params) => params.precise_interior_mut,
+            BorrowTrackerMethod::BorrowHarness => borrow_harness_precise_interior_mut(),
+            _ => false,
+        };
     let freeze_sensitive =
         precise_interior_mut && !place.layout.ty.is_freeze(*cx.tcx, cx.typing_env());
     if !freeze_sensitive {
@@ -1028,7 +1266,12 @@ pub(crate) fn log_retag_event<'tcx>(
     let Some(global) = cx.machine.borrow_tracker.as_ref() else {
         return interp_ok(());
     };
-    if !global.borrow().log_enabled {
+    let log_enabled = {
+        let mut global = global.borrow_mut();
+        global.record_borrow_event(BorrowEventCounterKind::Retag);
+        global.log_enabled
+    };
+    if !log_enabled {
         return interp_ok(());
     }
 
@@ -1265,27 +1508,8 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     .size_and_align_of_val(place)?
                     .map(|(size, _)| size)
                     .unwrap_or(place.layout.size);
-                let harness_retag_kind = matches!(method, BorrowTrackerMethod::BorrowHarness)
-                    .then(|| retag_pointer_type(ptr_type, info));
-                let harness_pointee_is_unpin = matches!(method, BorrowTrackerMethod::BorrowHarness)
-                    .then(|| retag_pointee_is_unpin(this, ptr_type, info));
-                let harness_is_box =
-                    matches!(method, BorrowTrackerMethod::BorrowHarness).then(|| retag_is_box(ptr_type, info));
-                let harness_source_is_raw_ptr =
-                    matches!(method, BorrowTrackerMethod::BorrowHarness)
-                        .then(|| matches!(ptr_type.kind(), ty::RawPtr(_, _)));
-                let harness_is_protect_place =
-                    matches!(method, BorrowTrackerMethod::BorrowHarness)
-                        .then(|| matches!(kind, ReborrowKind::ProtectPlace));
                 let should_reborrow = if matches!(method, BorrowTrackerMethod::BorrowHarness) {
-                    let retag_kind = harness_retag_kind.unwrap();
-                    crate::borrow_tracker::harness::generated::harness_should_retag(
-                        retag_kind,
-                        harness_pointee_is_unpin.unwrap(),
-                        harness_is_box.unwrap(),
-                        harness_source_is_raw_ptr.unwrap(),
-                        harness_is_protect_place.unwrap(),
-                    )
+                    true
                 } else {
                     match kind {
                         ReborrowKind::RefOrRaw(_) =>
@@ -1319,20 +1543,6 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     };
                     let new_tag = this.machine.borrow_tracker.as_mut().unwrap().get_mut().new_ptr();
                     if let Some((alloc_id, base_offset, orig_tag)) = loc {
-                        if matches!(method, BorrowTrackerMethod::BorrowHarness)
-                            && crate::borrow_tracker::harness::harness_debug_enabled()
-                        {
-                            eprintln!(
-                                "[harness reborrow skip] alloc={alloc_id:?} old={orig_tag:?} new={new_tag:?} kind={kind:?} retag={:?} size={} offset={base_offset:?} pointee_unpin={:?} is_box={:?} source_is_raw_ptr={:?} protect_place={:?} ty={}",
-                                harness_retag_kind,
-                                size.bytes(),
-                                harness_pointee_is_unpin,
-                                harness_is_box,
-                                harness_source_is_raw_ptr,
-                                harness_is_protect_place,
-                                ptr_type,
-                            );
-                        }
                         log_retag_event(
                             this,
                             place,
@@ -1351,8 +1561,9 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
                 size
             }
-            BorrowTrackerMethod::MutabilityTracker | BorrowTrackerMethod::DisableMutToConst =>
-                return interp_ok(place.clone()),
+            BorrowTrackerMethod::MutabilityTracker | BorrowTrackerMethod::DisableMutToConst => {
+                return interp_ok(place.clone());
+            }
         };
         trace!("Creating new permission with size {:?}", size);
         let new_tag = this.machine.borrow_tracker.as_mut().unwrap().get_mut().new_ptr();
@@ -1384,15 +1595,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 let register_protector = match method {
                     BorrowTrackerMethod::StackedBorrows => size != Size::ZERO,
                     BorrowTrackerMethod::TreeBorrows(_) => true,
-                    BorrowTrackerMethod::BorrowHarness => {
-                        let retag_kind = retag_pointer_type(ptr_type, info);
-                        !crate::borrow_tracker::harness::generated::harness_skip_retag(
-                            retag_kind,
-                            size == Size::ZERO,
-                            retag_pointee_is_unpin(this, ptr_type, info),
-                            retag_is_box(ptr_type, info),
-                        )
-                    }
+                    BorrowTrackerMethod::BorrowHarness => false,
                     BorrowTrackerMethod::MutabilityTracker
                     | BorrowTrackerMethod::DisableMutToConst => false,
                 };
@@ -1425,18 +1628,24 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             }
         }
 
-        match method {
-            BorrowTrackerMethod::StackedBorrows =>
-                this.sb_reborrow(place, loc, size, kind, ptr_type, new_tag, protector, info)?,
-            BorrowTrackerMethod::TreeBorrows(_) =>
-                this.tb_reborrow(place, loc, size, kind, ptr_type, new_tag, protector, info)?,
+        let harness_retag_created = match method {
+            BorrowTrackerMethod::StackedBorrows => {
+                this.sb_reborrow(place, loc, size, kind, ptr_type, new_tag, protector, info)?;
+                None
+            }
+            BorrowTrackerMethod::TreeBorrows(_) => {
+                this.tb_reborrow(place, loc, size, kind, ptr_type, new_tag, protector, info)?;
+                None
+            }
             BorrowTrackerMethod::BorrowHarness =>
-                this.h_reborrow(place, loc, size, kind, ptr_type, new_tag, protector, info)?,
+                Some(this.h_reborrow(place, loc, size, kind, ptr_type, new_tag, protector, info)?),
             _ => unreachable!("non-borrow-tracker model should have returned earlier"),
-        }
+        };
 
         let new_prov = match loc {
-            Some((alloc_id, _, _)) => Some(Provenance::Concrete { alloc_id, tag: new_tag }),
+            Some((alloc_id, _, _)) if harness_retag_created != Some(false) =>
+                Some(Provenance::Concrete { alloc_id, tag: new_tag }),
+            Some(_) => place.ptr().provenance,
             None => place.ptr().provenance,
         };
 
@@ -1448,20 +1657,13 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             enter_trace_span!(borrow_tracker::expose_tag, alloc_id = alloc_id.0, tag = tag.0);
         let this = self.eval_context_ref();
 
-        let log_enabled = this.machine.borrow_tracker.as_ref().unwrap().borrow().log_enabled;
-        if log_enabled {
-            let kind = this.get_alloc_info(alloc_id).kind;
-            match kind {
-                AllocKind::LiveData => {
-                    this.machine
-                        .borrow_tracker
-                        .as_ref()
-                        .unwrap()
-                        .borrow_mut()
-                        .event_log
-                        .push(BorrowEvent::Expose { alloc_id, tag: LogTag::Real(tag) });
-                }
-                _ => (),
+        if matches!(this.get_alloc_info(alloc_id).kind, AllocKind::LiveData) {
+            let mut borrow_tracker = this.machine.borrow_tracker.as_ref().unwrap().borrow_mut();
+            borrow_tracker.record_borrow_event(BorrowEventCounterKind::Expose);
+            if borrow_tracker.log_enabled {
+                borrow_tracker
+                    .event_log
+                    .push(BorrowEvent::Expose { alloc_id, tag: LogTag::Real(tag) });
             }
         }
 
@@ -1660,6 +1862,7 @@ impl AllocState {
         };
         if let Some(tmp) = &machine.borrow_tracker {
             let mut bt = tmp.borrow_mut();
+            bt.record_borrow_event(BorrowEventCounterKind::Access);
             if bt.log_enabled {
                 bt.event_log.push(BorrowEvent::Access {
                     kind: AccessKind::Read,
@@ -1717,6 +1920,7 @@ impl AllocState {
         };
         if let Some(tmp) = &machine.borrow_tracker {
             let mut bt = tmp.borrow_mut();
+            bt.record_borrow_event(BorrowEventCounterKind::Access);
             if bt.log_enabled {
                 bt.event_log.push(BorrowEvent::Access {
                     kind: AccessKind::Write,
@@ -1776,6 +1980,7 @@ impl AllocState {
         };
         if let Some(tmp) = &machine.borrow_tracker {
             let mut bt = tmp.borrow_mut();
+            bt.record_borrow_event(BorrowEventCounterKind::Dealloc);
             if bt.log_enabled {
                 bt.event_log.push(BorrowEvent::Dealloc { alloc_id, alloc_size: size, tag });
             }
@@ -1831,6 +2036,7 @@ impl AllocState {
             alloc_id = alloc_id.0,
             tag = tag.0
         );
+        global.borrow_mut().record_borrow_event(BorrowEventCounterKind::FnEnd);
         match self {
             AllocState::StackedBorrows(_sb) => interp_ok(()),
             AllocState::TreeBorrows(tb) => {

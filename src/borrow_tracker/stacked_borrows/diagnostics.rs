@@ -96,8 +96,9 @@ impl fmt::Display for InvalidationCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InvalidationCause::Access(kind) => write!(f, "{kind}"),
-            InvalidationCause::Retag(perm, info) =>
-                write!(f, "{perm:?} {retag}", retag = info.summary()),
+            InvalidationCause::Retag(perm, info) => {
+                write!(f, "{perm:?} {retag}", retag = info.summary())
+            }
         }
     }
 }
@@ -251,7 +252,7 @@ impl<'history, 'ecx, 'tcx> DiagnosticCx<'history, 'ecx, 'tcx> {
             None => {
                 last_creation.retag.permission = Some(perm);
             }
-            Some(previous) =>
+            Some(previous) => {
                 if previous != perm {
                     // 'Split up' the creation event.
                     let previous_range = last_creation.retag.range;
@@ -260,7 +261,8 @@ impl<'history, 'ecx, 'tcx> DiagnosticCx<'history, 'ecx, 'tcx> {
                     new_event.retag.range = alloc_range(self.offset, previous_range.end());
                     new_event.retag.permission = Some(perm);
                     self.history.creations.push(new_event);
-                },
+                }
+            }
         }
     }
 
@@ -473,8 +475,9 @@ impl<'history, 'ecx, 'tcx> DiagnosticCx<'history, 'ecx, 'tcx> {
         }
         let cause = match self.operation {
             Operation::Dealloc(_) => format!(" due to deallocation"),
-            Operation::Access(AccessOp { kind, tag, .. }) =>
-                format!(" due to {kind:?} access for {tag:?}"),
+            Operation::Access(AccessOp { kind, tag, .. }) => {
+                format!(" due to {kind:?} access for {tag:?}")
+            }
             Operation::Retag(RetagOp { orig_tag, permission, new_tag, .. }) => {
                 let permission = permission
                     .expect("start_grant should set the current permission before popping a tag");

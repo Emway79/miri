@@ -81,10 +81,12 @@ impl fmt::Display for TerminationInfo {
             TreeBorrowsUb { title, .. } => write!(f, "{title}"),
             GlobalDeadlock => write!(f, "the evaluated program deadlocked"),
             LocalDeadlock => write!(f, "a thread deadlocked"),
-            MultipleSymbolDefinitions { link_name, .. } =>
-                write!(f, "multiple definitions of symbol `{link_name}`"),
-            SymbolShimClashing { link_name, .. } =>
-                write!(f, "found `{link_name}` symbol definition that clashes with a built-in shim",),
+            MultipleSymbolDefinitions { link_name, .. } => {
+                write!(f, "multiple definitions of symbol `{link_name}`")
+            }
+            SymbolShimClashing { link_name, .. } => {
+                write!(f, "found `{link_name}` symbol definition that clashes with a built-in shim",)
+            }
             DataRace { involves_non_atomic, ptr, op1, op2, .. } =>
                 write!(
                     f,
